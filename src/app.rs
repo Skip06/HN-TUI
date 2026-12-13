@@ -1,6 +1,9 @@
 use crate::api::{Batch, Comment, HnClient, Story};
 use crate::ui;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
 use ratatui::DefaultTerminal;
 use std::{
     collections::HashMap,
@@ -108,6 +111,7 @@ pub struct App {
     pub split: bool,
     preview: Option<Instant>,
     pub history: crate::history::History,
+    pub targets: ui::Targets,
     pub help: Option<u16>,
     pub editing: bool,
     pub notice: Option<&'static str>,
@@ -134,6 +138,7 @@ impl App {
             split: false,
             preview: None,
             history: crate::history::History::load(),
+            targets: ui::Targets::default(),
             help: None,
             editing: false,
             notice: None,
@@ -147,9 +152,11 @@ impl App {
 
     pub fn run(&mut self) -> io::Result<()> {
         let mut terminal = ratatui::init();
-        let result = self.event_loop(&mut terminal);
+        let result = crossterm::execute!(io::stdout(), event::EnableMouseCapture)
+            .and_then(|()| self.event_loop(&mut terminal));
+        let cleanup = crossterm::execute!(io::stdout(), event::DisableMouseCapture);
         ratatui::restore();
-        result
+        result.and(cleanup)
     }
 
     fn refresh(&mut self) {
@@ -396,14 +403,73 @@ impl App {
             })? {
                 continue;
             }
-            dirty = true;
-            if let Event::Key(key) = event::read()?
-                && key.kind != KeyEventKind::Release
-                && !self.key(key)
-            {
-                return Ok(());
-            }
+            dirty = match event::read()? {
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    if !self.key(key) {
+                        return Ok(());
+                    }
+                    true
+                }
+                Event::Mouse(mouse) => self.mouse(mouse),
+                Event::Resize(..) => true,
+                _ => false,
+            };
         }
+    }
+
+    fn mouse(&mut self, mouse: MouseEvent) -> bool {
+        let delta = match mouse.kind {
+            MouseEventKind::ScrollUp => -1,
+            MouseEventKind::ScrollDown => 1,
+            MouseEventKind::Down(MouseButton::Left) => 0,
+            _ => return false,
+        };
+        if let Some(offset) = &mut self.help {
+            *offset = offset.saturating_add_signed(delta as i16);
+            return true;
+        }
+        let position = ratatui::layout::Position::new(mouse.column, mouse.row);
+        if delta == 0
+            && let Some(index) = self
+                .targets
+                .tabs
+                .iter()
+                .position(|tab| tab.contains(position))
+        {
+            self.editing = false;
+            self.select_feed(index);
+        } else if self.targets.stories.contains(position) {
+            self.editing = false;
+            self.back();
+            if delta == 0 {
+                let row = (mouse.row - self.targets.stories.y) as usize / 2;
+                let index = self.feed().offset + row;
+                if row < self.page_size && index < self.feed().visible().count() {
+                    self.feeds[self.active].selected = index;
+                    self.selection_changed();
+                    if !self.split {
+                        self.discussion(false);
+                    }
+                }
+            } else {
+                self.navigate(delta);
+            }
+        } else if self.targets.comments.contains(position) {
+            self.editing = false;
+            self.discussion(false);
+            if delta == 0 {
+                let row = (mouse.row - self.targets.comments.y) as usize;
+                if self.comment_offset + row < self.actions.len() {
+                    self.cursor = self.comment_offset + row;
+                    self.activate();
+                }
+            } else {
+                self.navigate(delta * 3);
+            }
+        } else {
+            return false;
+        }
+        true
     }
 
     fn key(&mut self, key: KeyEvent) -> bool {

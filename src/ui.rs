@@ -46,7 +46,15 @@ static THEME: std::sync::LazyLock<Palette> = std::sync::LazyLock::new(|| {
     }
 });
 
+#[derive(Default)]
+pub struct Targets {
+    pub tabs: [Rect; FEEDS.len()],
+    pub stories: Rect,
+    pub comments: Rect,
+}
+
 pub fn render(frame: &mut Frame, app: &mut App) {
+    app.targets = Targets::default();
     let [header, body, footer] = Layout::vertical([
         Constraint::Length(2),
         Constraint::Min(0),
@@ -125,6 +133,7 @@ fn draw_help(frame: &mut Frame, scroll: &mut u16) {
         ("r", "Refresh or retry"),
         ("Esc", "Back to stories or clear filter"),
         ("?", "Show or close shortcuts"),
+        ("Mouse", "Click feeds, stories or replies · wheel to move"),
         ("q", "Quit"),
     ];
     let area = frame.area();
@@ -171,7 +180,7 @@ fn draw_help(frame: &mut Frame, scroll: &mut u16) {
     );
 }
 
-fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_header(frame: &mut Frame, app: &mut App, area: Rect) {
     let mut tabs = vec![Span::styled(
         " HN ",
         Style::default()
@@ -192,6 +201,8 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(THEME.muted)
         };
         tabs.push(Span::raw(if compact { " " } else { "  " }));
+        let start = tabs.iter().map(Span::width).sum::<usize>() as u16;
+        app.targets.tabs[i] = Rect::new(area.x + start, area.y, label.len() as u16, 1);
         tabs.push(Span::styled(*label, style));
     }
     let feed = app.feed();
@@ -238,6 +249,7 @@ fn draw_stories(frame: &mut Frame, app: &mut App, mut list: Rect) {
         list.y += 1;
         list.height = list.height.saturating_sub(1);
     }
+    app.targets.stories = list;
     let visible = (list.height as usize / 2).max(1);
     app.keep_visible(visible);
     let feed = app.feed();
@@ -404,6 +416,7 @@ fn draw_comments(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let [body, bar] =
         Layout::horizontal([Constraint::Min(0), Constraint::Length(1)]).areas(chunks[1]);
+    app.targets.comments = body;
     let mut lines = discussion_lines(app, body.width as usize);
     let height = (body.height as usize).max(1);
     app.comment_viewport = height;

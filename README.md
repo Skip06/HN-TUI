@@ -35,6 +35,8 @@ Opening an article or focusing its discussion marks a story as read. Previews le
 | `r`       | Refresh or retry the current view |
 | `q`       | Quit                          |
 
+Click a feed tab or story to select it. In a narrow terminal, clicking a story opens the discussion. Click a comment to toggle its replies or use the wheel to move in the pane under the pointer.
+
 ## Tech Stack
 
 - **[Ratatui](https://crates.io/crates/ratatui)** + **[Crossterm](https://crates.io/crates/crossterm)** — TUI rendering & terminal control
