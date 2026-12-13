@@ -83,6 +83,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     } else if app.screen == Screen::Story {
         hints(&[
             ("j/k", "move", true),
+            ("?", "help", true),
             ("enter", "comments", true),
             ("o", "open", can_open),
             ("/", "filter", true),
@@ -93,6 +94,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     } else {
         hints(&[
             ("j/k", "scroll", true),
+            ("?", "help", true),
             ("enter", "replies", true),
             ("esc", "stories", true),
             ("f", "full", true),
@@ -102,6 +104,71 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         ])
     };
     frame.render_widget(ruled(Paragraph::new(keys), Borders::TOP), footer);
+    if let Some(scroll) = &mut app.help {
+        draw_help(frame, scroll);
+    }
+}
+
+fn draw_help(frame: &mut Frame, scroll: &mut u16) {
+    let shortcuts = [
+        ("j/k  ↓/↑", "Move through stories or discussion"),
+        ("1–6  ←/→", "Switch feeds"),
+        ("Tab  h/l", "Switch panes or focus left/right"),
+        ("Enter", "Focus discussion, fold replies, load or retry"),
+        ("f", "Toggle full-screen discussion"),
+        ("g/G  Home/End", "First or last item"),
+        ("Ctrl+u/d", "Half page up or down"),
+        ("/", "Filter title, domain or author · Enter applies"),
+        ("o", "Open article in browser"),
+        ("w", "Open discussion on Hacker News"),
+        ("y", "Copy article or HN link via OSC 52"),
+        ("r", "Refresh or retry"),
+        ("Esc", "Back to stories or clear filter"),
+        ("?", "Show or close shortcuts"),
+        ("q", "Quit"),
+    ];
+    let area = frame.area();
+    let width = area.width.min(66);
+    let mut lines = vec![];
+    for (key, description) in shortcuts {
+        let indent = if width < 38 { 2 } else { 16 };
+        let key = Span::styled(
+            format!(" {key}"),
+            Style::default()
+                .fg(THEME.accent)
+                .add_modifier(Modifier::BOLD),
+        );
+        let mut line = Line::from(key);
+        if width < 38 {
+            lines.push(line);
+            line = Line::default();
+        }
+        for part in wrap_text(
+            description,
+            (width as usize).saturating_sub(indent + 3).max(1),
+        ) {
+            line.push_span(" ".repeat(indent.saturating_sub(line.width())));
+            line.push_span(Span::styled(part, Style::default().fg(THEME.text)));
+            lines.push(std::mem::take(&mut line));
+        }
+    }
+    let height = area.height.min(lines.len() as u16 + 2);
+    *scroll = (*scroll).min((lines.len() as u16 + 2).saturating_sub(height));
+    let panel = Rect::new(
+        (area.width - width) / 2,
+        (area.height - height) / 2,
+        width,
+        height,
+    );
+    let block = Block::bordered()
+        .title(" Shortcuts ")
+        .title_bottom(" ↑↓ scroll · Esc close ")
+        .border_style(Style::default().fg(THEME.accent));
+    frame.render_widget(ratatui::widgets::Clear, panel);
+    frame.render_widget(
+        Paragraph::new(lines).block(block).scroll((*scroll, 0)),
+        panel,
+    );
 }
 
 fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
@@ -529,7 +596,7 @@ fn hints(keys: &[(&str, &str, bool)]) -> Line<'static> {
         } else {
             Style::default().fg(THEME.muted)
         };
-        let action_style = Style::default().fg(if *enabled { THEME.muted } else { THEME.muted });
+        let action_style = Style::default().fg(THEME.muted);
         spans.push(Span::styled((*key).to_string(), key_style));
         spans.push(Span::styled(format!(" {action}"), action_style));
     }

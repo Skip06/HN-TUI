@@ -26,6 +26,10 @@ pub struct Story {
 }
 
 impl Story {
+    pub fn thread_url(&self) -> String {
+        format!("https://news.ycombinator.com/item?id={}", self.id)
+    }
+
     pub fn domain(&self) -> &str {
         let Some(url) = self.url.as_deref() else {
             return "news.ycombinator.com";

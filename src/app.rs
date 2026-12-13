@@ -1,6 +1,6 @@
 use crate::api::{Batch, Comment, HnClient, Story};
 use crate::ui;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::DefaultTerminal;
 use std::{
     collections::HashMap,
@@ -108,6 +108,7 @@ pub struct App {
     pub split: bool,
     preview: Option<Instant>,
     pub history: crate::history::History,
+    pub help: Option<u16>,
     pub editing: bool,
     pub notice: Option<&'static str>,
     pub started: Instant,
@@ -133,6 +134,7 @@ impl App {
             split: false,
             preview: None,
             history: crate::history::History::load(),
+            help: None,
             editing: false,
             notice: None,
             started: Instant::now(),
@@ -397,61 +399,101 @@ impl App {
             dirty = true;
             if let Event::Key(key) = event::read()?
                 && key.kind != KeyEventKind::Release
+                && !self.key(key)
             {
-                self.notice = None;
-                if self.editing {
-                    self.filter_key(key.code);
-                    continue;
-                }
-                match key.code {
-                    KeyCode::Char('/') => {
-                        self.back();
-                        self.editing = true;
-                    }
-                    KeyCode::Esc
-                        if self.screen == Screen::Story && !self.feed().query.is_empty() =>
-                    {
-                        self.filter_key(KeyCode::Esc)
-                    }
-                    KeyCode::Char('q') => return Ok(()),
-                    KeyCode::Down | KeyCode::Char('j') => self.navigate(1),
-                    KeyCode::Up | KeyCode::Char('k') => self.navigate(-1),
-                    KeyCode::Enter if self.screen == Screen::Story => self.discussion(false),
-                    KeyCode::Enter => self.activate(),
-                    KeyCode::Char(c @ '1'..='6') => self.select_feed(c as usize - '1' as usize),
-                    KeyCode::Right => self.select_feed((self.active + 1) % FEEDS.len()),
-                    KeyCode::Left => {
-                        self.select_feed((self.active + FEEDS.len() - 1) % FEEDS.len())
-                    }
-                    KeyCode::Tab if self.screen == Screen::Comments => self.back(),
-                    KeyCode::Tab | KeyCode::Char('l') => self.discussion(false),
-                    KeyCode::Char('f') if self.feed().story().is_some() => {
-                        self.discussion(false);
-                        self.fullscreen = !self.fullscreen;
-                    }
-                    KeyCode::Esc | KeyCode::Char('h') => self.back(),
-                    KeyCode::Char('r')
-                        if matches!(
-                            self.actions.get(self.cursor),
-                            Some(Some(Action::Retry(_)))
-                        ) && self.screen == Screen::Comments =>
-                    {
-                        self.activate()
-                    }
-                    KeyCode::Char('r') if self.screen == Screen::Comments => self.discussion(true),
-                    KeyCode::Char('r') => self.refresh(),
-                    KeyCode::Char('o') => {
-                        if let Some(url) = self.feed().story().and_then(|s| s.url.as_ref()) {
-                            if open::that_detached(url).is_ok() {
-                                self.record_visit();
-                            } else {
-                                self.notice = Some("Could not open article");
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+                return Ok(());
             }
         }
+    }
+
+    fn key(&mut self, key: KeyEvent) -> bool {
+        self.notice = None;
+        if self.editing {
+            self.filter_key(key.code);
+            return true;
+        }
+        if let Some(offset) = &mut self.help {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('?') => self.help = None,
+                KeyCode::Down | KeyCode::Char('j') => *offset = offset.saturating_add(1),
+                KeyCode::Up | KeyCode::Char('k') => *offset = offset.saturating_sub(1),
+                KeyCode::Char('q') => return false,
+                _ => {}
+            }
+            return true;
+        }
+        match key.code {
+            KeyCode::Char('?') => self.help = Some(0),
+            KeyCode::Char('g') | KeyCode::Home => self.navigate(isize::MIN),
+            KeyCode::Char('G') | KeyCode::End => self.navigate(isize::MAX),
+            KeyCode::Char(c @ ('u' | 'd')) if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let page = if self.screen == Screen::Story {
+                    self.page_size
+                } else {
+                    self.comment_viewport
+                };
+                let step = (page / 2).max(1) as isize;
+                self.navigate(if c == 'u' { -step } else { step });
+            }
+            KeyCode::Char('w') => {
+                if let Some(story) = self.feed().story()
+                    && open::that_detached(story.thread_url()).is_err()
+                {
+                    self.notice = Some("Could not open HN discussion");
+                }
+            }
+            KeyCode::Char('y') => {
+                if let Some(story) = self.feed().story() {
+                    let url = story.url.clone().unwrap_or_else(|| story.thread_url());
+                    let copy = crossterm::clipboard::CopyToClipboard::to_clipboard_from(url);
+                    self.notice = Some(if crossterm::execute!(io::stdout(), copy).is_ok() {
+                        "URL sent to terminal clipboard"
+                    } else {
+                        "Could not copy URL"
+                    });
+                }
+            }
+            KeyCode::Char('/') => {
+                self.back();
+                self.editing = true;
+            }
+            KeyCode::Esc if self.screen == Screen::Story && !self.feed().query.is_empty() => {
+                self.filter_key(KeyCode::Esc)
+            }
+            KeyCode::Char('q') => return false,
+            KeyCode::Down | KeyCode::Char('j') => self.navigate(1),
+            KeyCode::Up | KeyCode::Char('k') => self.navigate(-1),
+            KeyCode::Enter if self.screen == Screen::Story => self.discussion(false),
+            KeyCode::Enter => self.activate(),
+            KeyCode::Char(c @ '1'..='6') => self.select_feed(c as usize - '1' as usize),
+            KeyCode::Right => self.select_feed((self.active + 1) % FEEDS.len()),
+            KeyCode::Left => self.select_feed((self.active + FEEDS.len() - 1) % FEEDS.len()),
+            KeyCode::Tab if self.screen == Screen::Comments => self.back(),
+            KeyCode::Tab | KeyCode::Char('l') => self.discussion(false),
+            KeyCode::Char('f') if self.feed().story().is_some() => {
+                self.discussion(false);
+                self.fullscreen = !self.fullscreen;
+            }
+            KeyCode::Esc | KeyCode::Char('h') => self.back(),
+            KeyCode::Char('r')
+                if matches!(self.actions.get(self.cursor), Some(Some(Action::Retry(_))))
+                    && self.screen == Screen::Comments =>
+            {
+                self.activate()
+            }
+            KeyCode::Char('r') if self.screen == Screen::Comments => self.discussion(true),
+            KeyCode::Char('r') => self.refresh(),
+            KeyCode::Char('o') => {
+                if let Some(url) = self.feed().story().and_then(|s| s.url.as_ref()) {
+                    if open::that_detached(url).is_ok() {
+                        self.record_visit();
+                    } else {
+                        self.notice = Some("Could not open article");
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
     }
 }

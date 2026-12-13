@@ -24,6 +24,11 @@ Opening an article or focusing its discussion marks a story as read. Previews le
 | `Tab`, `h` / `l` | Toggle focus, focus stories / discussion |
 | `f` | Toggle full-screen discussion |
 | `Enter`   | Focus discussion, fold/unfold replies, load more or retry on the highlighted line     |
+| `g` / `G`, `Home` / `End` | Jump to start or end |
+| `Ctrl+u` / `Ctrl+d` | Move half a page up or down |
+| `w` | Open the HN discussion in your browser |
+| `y` | Copy article URL or HN post link in terminals with OSC 52 clipboard support |
+| `?` | Toggle shortcut help. Scroll with arrows and close with `Esc` |
 | `o`       | Open story URL in browser     |
 | `/` | Filter this feed by title, domain or author. Press `Enter` to apply |
 | `Esc` | Back to stories or clear the filter |
