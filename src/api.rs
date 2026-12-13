@@ -25,6 +25,20 @@ pub struct Story {
     pub url: Option<String>,
 }
 
+impl Story {
+    pub fn domain(&self) -> &str {
+        let Some(url) = self.url.as_deref() else {
+            return "news.ycombinator.com";
+        };
+        let rest = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))
+            .unwrap_or(url);
+        let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+        host.strip_prefix("www.").unwrap_or(host)
+    }
+}
+
 use std::time::{SystemTime, UNIX_EPOCH};
 pub fn time_ago(unix_timestamp: i32) -> String {
     let age = SystemTime::now()

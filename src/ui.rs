@@ -76,13 +76,16 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         draw_comments(frame, app, body);
     }
     let can_open = app.feed().story().is_some_and(|s| s.url.is_some());
-    let keys = if let Some(message) = app.notice {
+    let keys = if app.editing {
+        hints(&[("enter", "apply", true), ("esc", "clear", true)])
+    } else if let Some(message) = app.notice {
         Line::styled(format!(" {message}"), Style::default().fg(THEME.accent))
     } else if app.screen == Screen::Story {
         hints(&[
             ("j/k", "move", true),
             ("enter", "comments", true),
             ("o", "open", can_open),
+            ("/", "filter", true),
             ("1–6", "feeds", true),
             ("r", "refresh", true),
             ("q", "quit", true),
@@ -160,13 +163,25 @@ fn draw_stories(frame: &mut Frame, app: &mut App, mut list: Rect) {
         list.y += 1;
         list.height = list.height.saturating_sub(1);
     }
+    if app.editing || !feed.query.is_empty() {
+        let suffix = if app.editing { "▏" } else { "" };
+        let count = feed.visible().count();
+        let query = format!(" / {}{suffix}  ·  {count} matches", feed.query);
+        frame.render_widget(Line::styled(query, Style::default().fg(THEME.accent)), list);
+        list.y += 1;
+        list.height = list.height.saturating_sub(1);
+    }
     let visible = (list.height as usize / 2).max(1);
     app.keep_visible(visible);
     let feed = app.feed();
-    if feed.stories.is_empty() && !feed.loading && feed.error.is_none() {
+    if feed.story().is_none() && !feed.loading && feed.error.is_none() {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                "  No stories loaded.",
+                if feed.query.is_empty() {
+                    "  No stories loaded."
+                } else {
+                    "  No matches · esc clear"
+                },
                 Style::default().fg(THEME.muted),
             ))),
             list,
@@ -174,8 +189,7 @@ fn draw_stories(frame: &mut Frame, app: &mut App, mut list: Rect) {
     } else {
         let title_width = (list.width as usize).saturating_sub(7);
         let items: Vec<ListItem> = feed
-            .stories
-            .iter()
+            .visible()
             .enumerate()
             .skip(feed.offset)
             .take(visible)
@@ -240,17 +254,13 @@ fn story_row(
     ]);
 
     let score = story.score.unwrap_or(0);
-    let source = story
-        .url
-        .as_deref()
-        .map(domain)
-        .unwrap_or_else(|| "news.ycombinator.com".into());
+    let source = story.domain();
     let comments = story.descendants.unwrap_or(0);
     let age = ago(story.time);
     let meta = if title_width < 48 {
         format!(
             "{} · {score} pts · {comments}c · {age}",
-            truncate(&source, title_width.saturating_sub(24).max(8))
+            truncate(source, title_width.saturating_sub(24).max(8))
         )
     } else {
         format!("{source} · {score} pts · {comments} comments · {age}")
@@ -289,10 +299,10 @@ fn draw_comments(frame: &mut Frame, app: &mut App, area: Rect) {
                 ago(story.time),
                 format!("{} comments", story.descendants.unwrap_or(0)),
             ];
-            if let Some(url) = story.url.as_deref() {
-                let host = domain(url);
+            if story.url.is_some() {
+                let host = story.domain();
                 if !host.is_empty() {
-                    parts.push(host);
+                    parts.push(host.to_owned());
                 }
             }
             truncate(&parts.join(" · "), width.saturating_sub(4))
@@ -538,15 +548,6 @@ fn spread(left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: usize) -> 
 
 fn ago(time: Option<i32>) -> String {
     time.map(time_ago).unwrap_or_else(|| "—".to_string())
-}
-
-fn domain(url: &str) -> String {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .unwrap_or(url);
-    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    host.strip_prefix("www.").unwrap_or(host).to_string()
 }
 
 fn truncate(text: &str, max: usize) -> String {

@@ -25,7 +25,8 @@ Opening an article or focusing its discussion marks a story as read. Previews le
 | `f` | Toggle full-screen discussion |
 | `Enter`   | Focus discussion, fold/unfold replies, load more or retry on the highlighted line     |
 | `o`       | Open story URL in browser     |
-| `Esc`     | Back to story list            |
+| `/` | Filter this feed by title, domain or author. Press `Enter` to apply |
+| `Esc` | Back to stories or clear the filter |
 | `r`       | Refresh or retry the current view |
 | `q`       | Quit                          |
 

@@ -19,7 +19,8 @@ pub const FEEDS: &[&str] = &["Top", "New", "Best", "Ask", "Show", "Jobs"];
 
 #[derive(Default)]
 pub struct Feed {
-    pub stories: Vec<Story>,
+    stories: Vec<Story>,
+    pub query: String,
     pub selected: usize,
     pub offset: usize,
     pub refreshed: Option<Instant>,
@@ -29,7 +30,25 @@ pub struct Feed {
 
 impl Feed {
     pub fn story(&self) -> Option<&Story> {
-        self.stories.get(self.selected)
+        self.visible().nth(self.selected)
+    }
+
+    pub fn visible(&self) -> impl Iterator<Item = &Story> {
+        let query = self.query.to_lowercase();
+        self.stories.iter().filter(move |story| {
+            query.is_empty()
+                || story.title.to_lowercase().contains(&query)
+                || story
+                    .by
+                    .as_ref()
+                    .is_some_and(|by| by.to_lowercase().contains(&query))
+                || story.domain().to_lowercase().contains(&query)
+        })
+    }
+
+    fn restore_selection(&mut self, selected: Option<i32>) {
+        let index = self.visible().position(|s| Some(s.id) == selected);
+        self.selected = index.unwrap_or_default();
     }
 
     fn update(&mut self, result: reqwest::Result<Batch<Story>>) {
@@ -44,11 +63,7 @@ impl Feed {
         }
         let selected = self.story().map(|s| s.id);
         self.stories = batch.items;
-        self.selected = self
-            .stories
-            .iter()
-            .position(|s| Some(s.id) == selected)
-            .unwrap_or(0);
+        self.restore_selection(selected);
         self.refreshed = Some(Instant::now());
     }
 }
@@ -93,6 +108,7 @@ pub struct App {
     pub split: bool,
     preview: Option<Instant>,
     pub history: crate::history::History,
+    pub editing: bool,
     pub notice: Option<&'static str>,
     pub started: Instant,
 }
@@ -117,6 +133,7 @@ impl App {
             split: false,
             preview: None,
             history: crate::history::History::load(),
+            editing: false,
             notice: None,
             started: Instant::now(),
         }
@@ -296,7 +313,7 @@ impl App {
         let feed = &mut self.feeds[self.active];
         feed.offset = feed
             .offset
-            .min(feed.stories.len().saturating_sub(self.page_size))
+            .min(feed.visible().count().saturating_sub(self.page_size))
             .clamp(
                 (feed.selected + 1).saturating_sub(self.page_size),
                 feed.selected,
@@ -310,7 +327,7 @@ impl App {
                 feed.selected = feed
                     .selected
                     .saturating_add_signed(delta)
-                    .min(feed.stories.len().saturating_sub(1));
+                    .min(feed.visible().count().saturating_sub(1));
                 self.selection_changed();
             }
             Screen::Comments => {
@@ -320,6 +337,28 @@ impl App {
                     .min(self.actions.len().saturating_sub(1));
             }
         }
+    }
+
+    fn filter_key(&mut self, key: KeyCode) {
+        let feed = &mut self.feeds[self.active];
+        let selected = feed.story().map(|s| s.id);
+        match key {
+            KeyCode::Esc => {
+                self.editing = false;
+                feed.query.clear();
+            }
+            KeyCode::Enter => {
+                self.editing = false;
+                return;
+            }
+            KeyCode::Backspace => {
+                feed.query.pop();
+            }
+            KeyCode::Char(c) => feed.query.push(c),
+            _ => return,
+        }
+        feed.restore_selection(selected);
+        self.selection_changed();
     }
 
     fn event_loop(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
@@ -360,7 +399,20 @@ impl App {
                 && key.kind != KeyEventKind::Release
             {
                 self.notice = None;
+                if self.editing {
+                    self.filter_key(key.code);
+                    continue;
+                }
                 match key.code {
+                    KeyCode::Char('/') => {
+                        self.back();
+                        self.editing = true;
+                    }
+                    KeyCode::Esc
+                        if self.screen == Screen::Story && !self.feed().query.is_empty() =>
+                    {
+                        self.filter_key(KeyCode::Esc)
+                    }
                     KeyCode::Char('q') => return Ok(()),
                     KeyCode::Down | KeyCode::Char('j') => self.navigate(1),
                     KeyCode::Up | KeyCode::Char('k') => self.navigate(-1),
