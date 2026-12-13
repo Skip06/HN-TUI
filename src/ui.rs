@@ -85,31 +85,40 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
     let can_open = app.feed().story().is_some_and(|s| s.url.is_some());
     let keys = if app.editing {
-        hints(&[("enter", "apply", true), ("esc", "clear", true)])
+        hints(
+            footer.width,
+            &[("enter", "apply", true), ("esc", "clear", true)],
+        )
     } else if let Some(message) = app.notice {
         Line::styled(format!(" {message}"), Style::default().fg(THEME.accent))
     } else if app.screen == Screen::Story {
-        hints(&[
-            ("j/k", "move", true),
-            ("?", "help", true),
-            ("enter", "comments", true),
-            ("o", "open", can_open),
-            ("/", "filter", true),
-            ("1–6", "feeds", true),
-            ("r", "refresh", true),
-            ("q", "quit", true),
-        ])
+        hints(
+            footer.width,
+            &[
+                ("j/k", "move", true),
+                ("?", "help", true),
+                ("enter", "comments", true),
+                ("o", "open", can_open),
+                ("/", "filter", true),
+                ("1–6", "feeds", true),
+                ("r", "refresh", true),
+                ("q", "quit", true),
+            ],
+        )
     } else {
-        hints(&[
-            ("j/k", "scroll", true),
-            ("?", "help", true),
-            ("enter", "replies", true),
-            ("esc", "stories", true),
-            ("f", "full", true),
-            ("o", "open", can_open),
-            ("r", "refresh", true),
-            ("q", "quit", true),
-        ])
+        hints(
+            footer.width,
+            &[
+                ("j/k", "scroll", true),
+                ("?", "help", true),
+                ("enter", "replies", true),
+                ("esc", "stories", true),
+                ("f", "full", true),
+                ("o", "open", can_open),
+                ("r", "refresh", true),
+                ("q", "quit", true),
+            ],
+        )
     };
     frame.render_widget(ruled(Paragraph::new(keys), Borders::TOP), footer);
     if let Some(scroll) = &mut app.help {
@@ -596,12 +605,18 @@ fn ruled(paragraph: Paragraph<'_>, borders: Borders) -> Paragraph<'_> {
     )
 }
 
-fn hints(keys: &[(&str, &str, bool)]) -> Line<'static> {
+fn hints(width: u16, keys: &[(&str, &str, bool)]) -> Line<'static> {
     let mut spans = vec![Span::raw(" ")];
-    for (index, (key, action, enabled)) in keys.iter().enumerate() {
-        if index > 0 {
-            spans.push(Span::styled("   ", Style::default().fg(THEME.muted)));
+    let mut remaining = width.saturating_sub(1) as usize;
+    let gap = if width >= 90 { "   " } else { "  " };
+    for (key, action, enabled) in keys {
+        let separator = if spans.len() == 1 { "" } else { gap };
+        let needed = separator.len() + Span::raw(*key).width() + 1 + action.len();
+        if needed > remaining {
+            continue;
         }
+        remaining -= needed;
+        spans.push(Span::raw(separator));
         let key_style = if *enabled {
             Style::default()
                 .fg(THEME.accent)
@@ -720,4 +735,22 @@ fn push_hard_break(
 fn spinner(app: &App) -> char {
     let frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
     frames[(app.started.elapsed().as_millis() / 100) as usize % frames.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_footer_only_shows_complete_shortcuts() {
+        let keys = [
+            ("j/k", "move", true),
+            ("?", "help", true),
+            ("enter", "comments", true),
+            ("q", "quit", true),
+        ];
+        let line = hints(26, &keys);
+        assert_eq!(line.to_string(), " j/k move  ? help  q quit");
+        assert!(line.width() <= 26);
+    }
 }
