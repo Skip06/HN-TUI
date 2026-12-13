@@ -368,82 +368,89 @@ fn story_row(
 }
 
 fn draw_comments(frame: &mut Frame, app: &mut App, area: Rect) {
-    if app.feed().story().is_none() {
+    let Some(selected) = app.feed().story() else {
         return;
-    }
+    };
+    let root = selected.id;
     let chunks = Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).split(area);
 
-    let story = app.feed().story();
+    let width = (chunks[0].width as usize).saturating_sub(4);
+    let title = truncate(&selected.title, width);
+    let mut parts = vec![
+        format!("{} pts", selected.score.unwrap_or(0)),
+        selected.by.clone().unwrap_or_else(|| "unknown".to_string()),
+        ago(selected.time),
+        format!("{} comments", selected.descendants.unwrap_or(0)),
+    ];
+    if selected.url.is_some() && !selected.domain().is_empty() {
+        parts.push(selected.domain().to_owned());
+    }
+    let meta = truncate(&parts.join(" · "), width);
 
-    let width = chunks[0].width as usize;
-    let title = story
-        .map(|story| truncate(&story.title, width.saturating_sub(4)))
-        .unwrap_or_else(|| "comments".to_string());
-    let meta = story
-        .map(|story| {
-            let mut parts = vec![
-                format!("{} pts", story.score.unwrap_or(0)),
-                story.by.clone().unwrap_or_else(|| "unknown".to_string()),
-                ago(story.time),
-                format!("{} comments", story.descendants.unwrap_or(0)),
-            ];
-            if story.url.is_some() {
-                let host = story.domain();
-                if !host.is_empty() {
-                    parts.push(host.to_owned());
-                }
-            }
-            truncate(&parts.join(" · "), width.saturating_sub(4))
-        })
-        .unwrap_or_default();
-
-    let header = Text::from(vec![
-        Line::from(vec![
-            Span::styled(
-                if app.screen == Screen::Comments {
-                    " ▸ "
-                } else {
-                    "   "
-                },
-                Style::default()
-                    .fg(THEME.accent)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                title,
-                Style::default()
-                    .fg(THEME.primary)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        Line::from(Span::styled(
-            format!("   {meta}"),
-            Style::default().fg(THEME.muted),
-        )),
-    ]);
+    let header =
+        Text::from(vec![
+            Line::from(vec![
+                Span::styled(
+                    if app.branches.get(&root).is_some_and(|branch| {
+                        branch.refreshing.is_some() || branch.loading.is_some()
+                    }) {
+                        format!(" {} ", spinner(app))
+                    } else if app.screen == Screen::Comments {
+                        " ▸ ".to_owned()
+                    } else {
+                        "   ".to_owned()
+                    },
+                    Style::default()
+                        .fg(THEME.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    title,
+                    Style::default()
+                        .fg(THEME.primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(Span::styled(
+                format!("   {meta}"),
+                Style::default().fg(THEME.muted),
+            )),
+        ]);
     frame.render_widget(ruled(Paragraph::new(header), Borders::BOTTOM), chunks[0]);
 
     let [body, bar] =
         Layout::horizontal([Constraint::Min(0), Constraint::Length(1)]).areas(chunks[1]);
     app.targets.comments = body;
-    let mut lines = discussion_lines(app, body.width as usize);
+    let minute = app.started.elapsed().as_secs() / 60;
+    if app.view.root != Some(root)
+        || app.view.width != body.width
+        || app.view.dirty
+        || app.view.minute != minute
+    {
+        let mut anchors = Vec::new();
+        let lines = discussion_lines(app, body.width as usize, &mut anchors);
+        if app.view.root == Some(root) {
+            app.cursor = app.view.restore_cursor(app.cursor, &anchors);
+        }
+        app.view = DiscussionView {
+            root: Some(root),
+            minute,
+            width: body.width,
+            dirty: false,
+            lines,
+            anchors,
+        };
+    }
+    let lines = &app.view.lines;
     let height = (body.height as usize).max(1);
     app.comment_viewport = height;
     app.cursor = app.cursor.min(lines.len().saturating_sub(1));
-    app.actions = lines.iter().map(|(_, action)| *action).collect();
     // Scroll the selection into view while keeping a little reading context below it.
     let margin = (height / 4).min(3);
     app.comment_offset = app
         .comment_offset
         .clamp((app.cursor + 1 + margin).saturating_sub(height), app.cursor)
         .min(lines.len().saturating_sub(height));
-    if app.screen == Screen::Comments
-        && let Some((line, _)) = lines.get_mut(app.cursor)
-    {
-        line.style = Style::default().bg(THEME.selected);
-        line.spans
-            .insert(0, Span::styled("▸", Style::default().fg(THEME.accent)));
-    }
     if lines.len() > height {
         let mut state = ScrollbarState::new(lines.len() - height + 1)
             .position(app.comment_offset)
@@ -457,22 +464,67 @@ fn draw_comments(frame: &mut Frame, app: &mut App, area: Rect) {
             &mut state,
         );
     }
-    for (row, (mut line, _)) in lines
-        .into_iter()
+    for (row, (line, _)) in lines
+        .iter()
         .skip(app.comment_offset)
         .take(height)
         .enumerate()
     {
-        if app.screen != Screen::Comments || app.comment_offset + row != app.cursor {
-            line.spans.insert(0, Span::raw(" "));
-        }
+        let mut line = line.clone();
+        let marker = if app.screen == Screen::Comments && app.comment_offset + row == app.cursor {
+            line.style = Style::default().bg(THEME.selected);
+            Span::styled("▸", Style::default().fg(THEME.accent))
+        } else {
+            Span::raw(" ")
+        };
+        line.spans.insert(0, marker);
         frame.render_widget(line, Rect::new(body.x, body.y + row as u16, body.width, 1));
     }
 }
 
 type DiscussionLine = (Line<'static>, Option<Action>);
 
-fn discussion_lines(app: &App, width: usize) -> Vec<DiscussionLine> {
+#[derive(Default)]
+pub struct DiscussionView {
+    root: Option<i32>,
+    minute: u64,
+    width: u16,
+    dirty: bool,
+    lines: Vec<DiscussionLine>,
+    anchors: Vec<(i32, usize)>,
+}
+
+impl DiscussionView {
+    pub fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub fn action(&self, row: usize) -> Option<Action> {
+        self.lines.get(row).and_then(|(_, action)| *action)
+    }
+
+    pub fn invalidate(&mut self, root: i32) {
+        if self.root == Some(root) {
+            self.dirty = true;
+        }
+    }
+
+    fn restore_cursor(&self, cursor: usize, anchors: &[(i32, usize)]) -> usize {
+        let Some(&(id, start)) = self.anchors.iter().rev().find(|(_, row)| *row <= cursor) else {
+            return cursor;
+        };
+        anchors
+            .iter()
+            .find(|(key, _)| *key == id)
+            .map_or(cursor, |(_, row)| row + cursor - start)
+    }
+}
+
+fn discussion_lines(
+    app: &App,
+    width: usize,
+    anchors: &mut Vec<(i32, usize)>,
+) -> Vec<DiscussionLine> {
     let mut lines = Vec::new();
     let Some(story) = app.feed().story() else {
         return lines;
@@ -495,7 +547,7 @@ fn discussion_lines(app: &App, width: usize) -> Vec<DiscussionLine> {
             None,
         ));
     } else if app.branches.contains_key(&story.id) {
-        append_branch(app, story.id, 0, width, &mut lines);
+        append_branch(app, story.id, 0, width, &mut lines, anchors);
     } else {
         lines.push((Line::raw(" …"), None));
     }
@@ -508,6 +560,7 @@ fn append_branch(
     depth: usize,
     width: usize,
     lines: &mut Vec<DiscussionLine>,
+    anchors: &mut Vec<(i32, usize)>,
 ) {
     let Some(branch) = app.branches.get(&parent) else {
         return;
@@ -547,6 +600,7 @@ fn append_branch(
                 Style::default().fg(THEME.muted),
             ),
         ]);
+        anchors.push((*id, lines.len()));
         lines.push((header, action));
         for text in wrap_text(&comment_body(comment), available) {
             lines.push((
@@ -559,23 +613,32 @@ fn append_branch(
         }
         lines.push((Line::raw(""), action));
         if expanded && has_replies {
-            append_branch(app, *id, depth + 1, width, lines);
+            append_branch(app, *id, depth + 1, width, lines, anchors);
         }
     }
-    if branch.loading {
-        lines.push((
-            Line::raw(format!("{guides}{} Loading discussion…", spinner(app))),
-            None,
-        ));
-    } else if branch.failed > 0 {
+    if !branch.unavailable.is_empty() {
         lines.push((
             Line::styled(
-                format!("{guides}{} unavailable · enter retry", branch.failed),
+                format!("{guides}{} unavailable", branch.unavailable.len()),
+                Style::default().fg(THEME.muted),
+            ),
+            None,
+        ));
+    }
+    if branch.loading.is_some() {
+        lines.push((Line::raw(format!("{guides}Loading discussion…")), None));
+        return;
+    }
+    if !branch.failed.is_empty() {
+        lines.push((
+            Line::styled(
+                format!("{guides}{} failed · enter retry", branch.failed.len()),
                 Style::default().fg(THEME.accent),
             ),
             Some(Action::Retry(parent)),
         ));
-    } else if branch.shown < branch.ids.len() {
+    }
+    if branch.shown < branch.ids.len() {
         let remaining = branch.ids.len() - branch.shown;
         lines.push((
             Line::styled(

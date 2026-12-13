@@ -90,30 +90,41 @@ impl HnClient {
         Ok(self.items(&ids[..ids.len().min(30)]).await)
     }
 
+    pub async fn story(&self, id: i32) -> reqwest::Result<Story> {
+        self.get(&format!("item/{id}")).await
+    }
+
     pub async fn items<T: serde::de::DeserializeOwned>(&self, ids: &[i32]) -> Batch<T> {
         use futures::{StreamExt, stream};
         let mut requests = stream::iter(
             ids.iter()
                 .copied()
-                .map(|id| async move { self.get::<T>(&format!("item/{id}")).await }),
+                .map(|id| async move { (id, self.get::<Option<T>>(&format!("item/{id}")).await) }),
         )
         .buffered(12);
 
         let mut items = Vec::new();
-        let mut failed = 0;
-        while let Some(result) = requests.next().await {
+        let mut failed = Vec::new();
+        let mut unavailable = Vec::new();
+        while let Some((id, result)) = requests.next().await {
             match result {
-                Ok(item) => items.push(item),
-                Err(_) => failed += 1,
+                Ok(Some(item)) => items.push(item),
+                Ok(None) => unavailable.push(id),
+                Err(_) => failed.push(id),
             }
         }
-        Batch { items, failed }
+        Batch {
+            items,
+            failed,
+            unavailable,
+        }
     }
 }
 
 pub struct Batch<T> {
     pub items: Vec<T>,
-    pub failed: usize,
+    pub failed: Vec<i32>,
+    pub unavailable: Vec<i32>,
 }
 
 pub fn strip_html(s: &str) -> String {
