@@ -92,6 +92,8 @@ pub struct App {
     pub fullscreen: bool,
     pub split: bool,
     preview: Option<Instant>,
+    pub history: crate::history::History,
+    pub notice: Option<&'static str>,
     pub started: Instant,
 }
 
@@ -114,6 +116,8 @@ impl App {
             fullscreen: false,
             split: false,
             preview: None,
+            history: crate::history::History::load(),
+            notice: None,
             started: Instant::now(),
         }
     }
@@ -229,8 +233,20 @@ impl App {
         self.fullscreen = false;
     }
 
+    fn record_visit(&mut self) {
+        if let Some(story) = self.feed().story() {
+            let (id, count) = (story.id, story.descendants.unwrap_or(0));
+            if self.history.previous(id) != Some(count) && self.history.record(id, count).is_err() {
+                self.notice = Some("Could not save reading history");
+            }
+        }
+    }
+
     fn discussion(&mut self, retry: bool) {
         if self.feed().story().is_some() {
+            if self.screen == Screen::Story {
+                self.record_visit();
+            }
             self.screen = Screen::Comments;
             self.request_discussion(retry);
         }
@@ -343,6 +359,7 @@ impl App {
             if let Event::Key(key) = event::read()?
                 && key.kind != KeyEventKind::Release
             {
+                self.notice = None;
                 match key.code {
                     KeyCode::Char('q') => return Ok(()),
                     KeyCode::Down | KeyCode::Char('j') => self.navigate(1),
@@ -373,7 +390,11 @@ impl App {
                     KeyCode::Char('r') => self.refresh(),
                     KeyCode::Char('o') => {
                         if let Some(url) = self.feed().story().and_then(|s| s.url.as_ref()) {
-                            let _ = open::that_detached(url);
+                            if open::that_detached(url).is_ok() {
+                                self.record_visit();
+                            } else {
+                                self.notice = Some("Could not open article");
+                            }
                         }
                     }
                     _ => {}

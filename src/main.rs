@@ -1,5 +1,6 @@
 mod api;
 mod app;
+mod history;
 mod ui;
 
 #[tokio::main]

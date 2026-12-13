@@ -13,6 +13,8 @@ A terminal-based [Hacker News](https://news.ycombinator.com/) reader built with 
 
 At 110 columns or wider, pause on a story for 300 ms to preview the discussion. Narrower terminals show one pane at a time. Each feed keeps its own selection and scroll position.
 
+Opening an article or focusing its discussion marks a story as read. Previews leave it unread. Muted titles show visited stories and `+12` means the comment count has increased by 12 since your visit. History stores story IDs and counts in `$XDG_STATE_HOME/hn_tui/history.json` (default `~/.local/state/hn_tui/history.json` on Linux).
+
 ## Keybindings
 
 | Key       | Action                        |

@@ -76,7 +76,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         draw_comments(frame, app, body);
     }
     let can_open = app.feed().story().is_some_and(|s| s.url.is_some());
-    let keys = if app.screen == Screen::Story {
+    let keys = if let Some(message) = app.notice {
+        Line::styled(format!(" {message}"), Style::default().fg(THEME.accent))
+    } else if app.screen == Screen::Story {
         hints(&[
             ("j/k", "move", true),
             ("enter", "comments", true),
@@ -183,6 +185,7 @@ fn draw_stories(frame: &mut Frame, app: &mut App, mut list: Rect) {
                     story,
                     index == feed.selected,
                     app.screen == Screen::Story,
+                    app.history.previous(story.id),
                     title_width,
                 )
             })
@@ -196,6 +199,7 @@ fn story_row(
     story: &crate::api::Story,
     selected: bool,
     focused: bool,
+    previous: Option<i32>,
     title_width: usize,
 ) -> ListItem<'static> {
     let marker = if selected && focused {
@@ -207,7 +211,9 @@ fn story_row(
     };
     let marker_style = Style::default().fg(if selected { THEME.accent } else { THEME.muted });
     let rank_style = Style::default().fg(if selected { THEME.accent } else { THEME.muted });
-    let title_style = if selected {
+    let title_style = if previous.is_some() {
+        Style::default().fg(THEME.muted)
+    } else if selected {
         Style::default()
             .fg(THEME.primary)
             .add_modifier(Modifier::BOLD)
@@ -215,10 +221,22 @@ fn story_row(
         Style::default().fg(THEME.text)
     };
 
+    let delta = previous
+        .map(|count| story.descendants.unwrap_or(0).saturating_sub(count))
+        .unwrap_or(0);
+    let badge = if delta > 0 {
+        format!(" +{delta}")
+    } else {
+        String::new()
+    };
     let title = Line::from(vec![
         Span::styled(format!(" {marker} "), marker_style),
         Span::styled(format!("{:02}  ", index + 1), rank_style),
-        Span::styled(truncate(&story.title, title_width), title_style),
+        Span::styled(
+            truncate(&story.title, title_width.saturating_sub(badge.len())),
+            title_style,
+        ),
+        Span::styled(badge, Style::default().fg(THEME.accent)),
     ]);
 
     let score = story.score.unwrap_or(0);
@@ -532,7 +550,10 @@ fn domain(url: &str) -> String {
 }
 
 fn truncate(text: &str, max: usize) -> String {
-    if max == 0 || Span::raw(text).width() <= max {
+    if max == 0 {
+        return String::new();
+    }
+    if Span::raw(text).width() <= max {
         return text.to_string();
     }
     let budget = max.saturating_sub(1);
