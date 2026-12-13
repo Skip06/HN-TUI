@@ -27,23 +27,16 @@ pub struct Story {
 
 use std::time::{SystemTime, UNIX_EPOCH};
 pub fn time_ago(unix_timestamp: i32) -> String {
-    let now = SystemTime::now()
+    let age = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i32; //as i32 is typecasting
-
-    let seconds_ago = now - unix_timestamp;
-
-    if seconds_ago < 60 {
-        format!("{}sec ago", seconds_ago)
-    } else if seconds_ago < 3600 {
-        format!("{}min ago", seconds_ago / 60)
-    } else if seconds_ago < 86400 {
-        format!("{}hrs ago", seconds_ago / 3600)
-    } else if seconds_ago < 2592000 {
-        format!("{}day ago", seconds_ago / 86400)
-    } else {
-        format!("{}month ago", seconds_ago / 2592000)
+        .unwrap_or_default()
+        .as_secs()
+        .saturating_sub(unix_timestamp.max(0) as u64);
+    match age {
+        0..60 => "now".into(),
+        60..3600 => format!("{}m", age / 60),
+        3600..86400 => format!("{}h", age / 3600),
+        _ => format!("{}d", age / 86400),
     }
 }
 

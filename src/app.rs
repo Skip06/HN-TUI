@@ -15,7 +15,7 @@ pub enum Screen {
     Comments,
 }
 
-pub const FEEDS: &[&str] = &["Top"];
+pub const FEEDS: &[&str] = &["Top", "New", "Best", "Ask", "Show", "Jobs"];
 
 #[derive(Default)]
 pub struct Feed {
@@ -77,6 +77,9 @@ pub struct App {
     pub comment_viewport: usize,
     pub comment_line_count: usize,
     pub page_size: usize,
+    pub fullscreen: bool,
+    pub split: bool,
+    preview: Option<Instant>,
     pub started: Instant,
 }
 
@@ -95,6 +98,9 @@ impl App {
             comment_viewport: 0,
             comment_line_count: 0,
             page_size: 1,
+            fullscreen: false,
+            split: false,
+            preview: None,
             started: Instant::now(),
         }
     }
@@ -145,18 +151,58 @@ impl App {
         });
     }
 
+    fn select_feed(&mut self, index: usize) {
+        self.active = index;
+        self.back();
+        self.selection_changed();
+        if self.feed().refreshed.is_none() {
+            self.refresh();
+        }
+    }
+
+    fn selection_changed(&mut self) {
+        self.comment_offset = 0;
+        self.preview = Some(Instant::now() + Duration::from_millis(300));
+        if self.feed().story().is_none() {
+            self.back();
+        }
+    }
+
+    fn back(&mut self) {
+        self.screen = Screen::Story;
+        self.fullscreen = false;
+    }
+
     fn discussion(&mut self, retry: bool) {
+        if self.feed().story().is_some() {
+            self.screen = Screen::Comments;
+            self.request_discussion(retry);
+        }
+    }
+
+    fn request_discussion(&mut self, retry: bool) {
+        self.preview = None;
         if let Some(story) = self.feed().story() {
             let id = story.id;
             let kids = story.kids.clone().unwrap_or_default();
             self.load_comments(id, &kids[..kids.len().min(10)], retry);
-            self.screen = Screen::Comments;
         }
     }
 
     fn apply(&mut self, update: Update) {
         match update {
-            Update::Feed(index, result) => self.feeds[index].update(result),
+            Update::Feed(index, result) => {
+                let previous = self.feed().story().map(|story| story.id);
+                self.feeds[index].update(result);
+                if index == self.active {
+                    if previous != self.feed().story().map(|story| story.id) {
+                        self.selection_changed();
+                    }
+                    if self.screen == Screen::Comments {
+                        self.request_discussion(false);
+                    }
+                }
+            }
             Update::Comments(parent, batch) => {
                 let branch = self.branches.entry(parent).or_default();
                 branch.loading = false;
@@ -188,7 +234,7 @@ impl App {
                     .selected
                     .saturating_add_signed(delta)
                     .min(feed.stories.len().saturating_sub(1));
-                self.comment_offset = 0;
+                self.selection_changed();
             }
             Screen::Comments => {
                 let max = self
@@ -208,7 +254,13 @@ impl App {
                 self.apply(update);
                 dirty = true;
             }
-            let loading = self.feed().loading || self.branches.values().any(|b| b.loading);
+            if self.split && self.preview.is_some_and(|time| time <= Instant::now()) {
+                self.request_discussion(false);
+                dirty = true;
+            }
+            let loading = (self.split && self.preview.is_some())
+                || self.feeds.iter().any(|feed| feed.loading)
+                || self.branches.values().any(|b| b.loading);
             let interval = if loading {
                 Duration::from_millis(100)
             } else {
@@ -219,7 +271,7 @@ impl App {
                 last_draw = Instant::now();
                 dirty = false;
             }
-            if !event::poll(if loading {
+            if !event::poll(if loading || (self.split && self.preview.is_some()) {
                 Duration::from_millis(50)
             } else {
                 interval
@@ -232,10 +284,21 @@ impl App {
             {
                 match key.code {
                     KeyCode::Char('q') => return Ok(()),
-                    KeyCode::Down => self.navigate(1),
-                    KeyCode::Up => self.navigate(-1),
+                    KeyCode::Down | KeyCode::Char('j') => self.navigate(1),
+                    KeyCode::Up | KeyCode::Char('k') => self.navigate(-1),
                     KeyCode::Enter if self.screen == Screen::Story => self.discussion(false),
-                    KeyCode::Esc => self.screen = Screen::Story,
+                    KeyCode::Char(c @ '1'..='6') => self.select_feed(c as usize - '1' as usize),
+                    KeyCode::Right => self.select_feed((self.active + 1) % FEEDS.len()),
+                    KeyCode::Left => {
+                        self.select_feed((self.active + FEEDS.len() - 1) % FEEDS.len())
+                    }
+                    KeyCode::Tab if self.screen == Screen::Comments => self.back(),
+                    KeyCode::Tab | KeyCode::Char('l') => self.discussion(false),
+                    KeyCode::Char('f') if self.feed().story().is_some() => {
+                        self.discussion(false);
+                        self.fullscreen = !self.fullscreen;
+                    }
+                    KeyCode::Esc | KeyCode::Char('h') => self.back(),
                     KeyCode::Char('r') if self.screen == Screen::Comments => self.discussion(true),
                     KeyCode::Char('r') => self.refresh(),
                     KeyCode::Char('o') => {

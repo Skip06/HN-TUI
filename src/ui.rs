@@ -1,5 +1,5 @@
 use crate::api::{strip_html, time_ago};
-use crate::app::{App, Screen};
+use crate::app::{App, FEEDS, Screen};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -10,64 +10,139 @@ use ratatui::{
     },
 };
 
-const ORANGE: Color = Color::Rgb(255, 102, 0);
-const CREAM: Color = Color::Rgb(236, 228, 214);
-const TITLE: Color = Color::Rgb(214, 208, 198);
-const DIM: Color = Color::Rgb(154, 146, 134);
-const FAINT: Color = Color::Rgb(96, 88, 78);
-const RULE: Color = Color::Rgb(78, 56, 34);
-const SELECT_BG: Color = Color::Rgb(48, 28, 10);
-
-pub fn render(frame: &mut Frame, app: &mut App) {
-    match app.screen {
-        Screen::Story => draw_stories(frame, app),
-        Screen::Comments => draw_comments(frame, app),
-    }
+struct Palette {
+    accent: Color,
+    primary: Color,
+    text: Color,
+    muted: Color,
+    rule: Color,
+    selected: Color,
+    author: Color,
 }
 
-fn draw_stories(frame: &mut Frame, app: &mut App) {
-    let area = frame.area();
-    let chunks = Layout::vertical([
+static THEME: std::sync::LazyLock<Palette> = std::sync::LazyLock::new(|| {
+    let background = std::env::var("COLORFGBG").unwrap_or_default();
+    if matches!(background.rsplit(';').next(), Some("7" | "15")) {
+        Palette {
+            accent: Color::Rgb(177, 65, 0),
+            primary: Color::Rgb(38, 34, 31),
+            text: Color::Rgb(54, 50, 46),
+            muted: Color::Rgb(94, 88, 84),
+            rule: Color::Rgb(196, 190, 184),
+            selected: Color::Rgb(255, 234, 214),
+            author: Color::Rgb(137, 80, 14),
+        }
+    } else {
+        Palette {
+            accent: Color::Rgb(255, 102, 0),
+            primary: Color::Rgb(230, 225, 217),
+            text: Color::Rgb(212, 212, 212),
+            muted: Color::Rgb(146, 146, 146),
+            rule: Color::Rgb(56, 56, 56),
+            selected: Color::Rgb(48, 32, 20),
+            author: Color::Rgb(229, 181, 103),
+        }
+    }
+});
+
+pub fn render(frame: &mut Frame, app: &mut App) {
+    let [header, body, footer] = Layout::vertical([
         Constraint::Length(2),
         Constraint::Min(0),
         Constraint::Length(2),
     ])
-    .split(area);
-
-    let visible = (chunks[1].height as usize / 2).max(1);
-    app.keep_visible(visible);
-    let feed = app.feed();
-
-    let width = chunks[0].width as usize;
-    let pos = if feed.stories.is_empty() {
-        0
+    .areas(frame.area());
+    app.split = body.width >= 110 && !app.fullscreen;
+    draw_header(frame, app, header);
+    if app.split {
+        let [left, divider, right] = Layout::horizontal([
+            Constraint::Percentage(40),
+            Constraint::Length(1),
+            Constraint::Fill(1),
+        ])
+        .areas(body);
+        frame.render_widget(
+            Block::default()
+                .borders(Borders::LEFT)
+                .border_style(Style::default().fg(THEME.rule)),
+            divider,
+        );
+        draw_stories(frame, app, left);
+        draw_comments(frame, app, right);
+    } else if app.screen == Screen::Story {
+        draw_stories(frame, app, body);
     } else {
-        feed.selected + 1
+        draw_comments(frame, app, body);
+    }
+    let can_open = app.feed().story().is_some_and(|s| s.url.is_some());
+    let keys = if app.screen == Screen::Story {
+        hints(&[
+            ("j/k", "move", true),
+            ("enter", "comments", true),
+            ("o", "open", can_open),
+            ("1–6", "feeds", true),
+            ("r", "refresh", true),
+            ("q", "quit", true),
+        ])
+    } else {
+        hints(&[
+            ("j/k", "scroll", true),
+            ("esc", "stories", true),
+            ("f", "full", true),
+            ("o", "open", can_open),
+            ("r", "refresh", true),
+            ("q", "quit", true),
+        ])
     };
-    let header = spread(
-        vec![
-            Span::styled(
-                " HN ",
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(ORANGE)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            Span::styled(crate::app::FEEDS[app.active], Style::default().fg(CREAM)),
-        ],
-        vec![
-            Span::styled(pos.to_string(), Style::default().fg(ORANGE)),
-            Span::styled(
-                format!(" / {} ", feed.stories.len()),
-                Style::default().fg(DIM),
-            ),
-        ],
-        width,
-    );
-    frame.render_widget(ruled(Paragraph::new(header), Borders::BOTTOM), chunks[0]);
+    frame.render_widget(ruled(Paragraph::new(keys), Borders::TOP), footer);
+}
 
-    let mut list = chunks[1];
+fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
+    let mut tabs = vec![Span::styled(
+        " HN ",
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Rgb(255, 102, 0))
+            .add_modifier(Modifier::BOLD),
+    )];
+    let compact = area.width < 40;
+    for (i, label) in FEEDS.iter().enumerate() {
+        if area.width < 33 && i != app.active {
+            continue;
+        }
+        let style = if i == app.active {
+            Style::default()
+                .fg(THEME.accent)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            Style::default().fg(THEME.muted)
+        };
+        tabs.push(Span::raw(if compact { " " } else { "  " }));
+        tabs.push(Span::styled(*label, style));
+    }
+    let feed = app.feed();
+    let status = feed
+        .refreshed
+        .map(|time| {
+            let mins = time.elapsed().as_secs() / 60;
+            if mins == 0 {
+                "↻ just now ".to_owned()
+            } else {
+                format!("↻ {mins}m ago ")
+            }
+        })
+        .unwrap_or_default();
+    let right = if area.width >= 56 {
+        vec![Span::styled(status, Style::default().fg(THEME.muted))]
+    } else {
+        vec![]
+    };
+    let header = spread(tabs, right, area.width as usize);
+    frame.render_widget(ruled(Paragraph::new(header), Borders::BOTTOM), area);
+}
+
+fn draw_stories(frame: &mut Frame, app: &mut App, mut list: Rect) {
+    let feed = app.feed();
     if feed.loading || feed.error.is_some() {
         let status = if feed.loading {
             format!(" {} Loading stories…", spinner(app))
@@ -75,66 +150,67 @@ fn draw_stories(frame: &mut Frame, app: &mut App) {
             format!(" {} · r retry", feed.error.as_deref().unwrap_or_default())
         };
         frame.render_widget(
-            Paragraph::new(status).style(Style::default().fg(ORANGE)),
+            Paragraph::new(status).style(Style::default().fg(THEME.accent)),
             list,
         );
         list.y += 1;
         list.height = list.height.saturating_sub(1);
     }
+    let visible = (list.height as usize / 2).max(1);
+    app.keep_visible(visible);
+    let feed = app.feed();
     if feed.stories.is_empty() && !feed.loading && feed.error.is_none() {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 "  No stories loaded.",
-                Style::default().fg(DIM),
+                Style::default().fg(THEME.muted),
             ))),
-            chunks[1],
+            list,
         );
     } else {
-        let title_width = (chunks[1].width as usize).saturating_sub(7);
+        let title_width = (list.width as usize).saturating_sub(7);
         let items: Vec<ListItem> = feed
             .stories
             .iter()
             .enumerate()
             .skip(feed.offset)
             .take(visible)
-            .map(|(index, story)| story_row(index, story, index == feed.selected, title_width))
+            .map(|(index, story)| {
+                story_row(
+                    index,
+                    story,
+                    index == feed.selected,
+                    app.screen == Screen::Story,
+                    title_width,
+                )
+            })
             .collect();
         frame.render_widget(List::new(items), list);
     }
-
-    let can_open = feed
-        .stories
-        .get(feed.selected)
-        .and_then(|story| story.url.as_ref())
-        .is_some();
-    frame.render_widget(
-        ruled(
-            Paragraph::new(hints(&[
-                ("↑↓", "move", true),
-                ("enter", "comments", true),
-                ("o", "open", can_open),
-                ("r", "refresh", true),
-                ("q", "quit", true),
-            ])),
-            Borders::TOP,
-        ),
-        chunks[2],
-    );
 }
 
 fn story_row(
     index: usize,
     story: &crate::api::Story,
     selected: bool,
+    focused: bool,
     title_width: usize,
 ) -> ListItem<'static> {
-    let marker = if selected { "▸" } else { " " };
-    let marker_style = Style::default().fg(if selected { ORANGE } else { FAINT });
-    let rank_style = Style::default().fg(if selected { ORANGE } else { DIM });
-    let title_style = if selected {
-        Style::default().fg(CREAM).add_modifier(Modifier::BOLD)
+    let marker = if selected && focused {
+        "▸"
+    } else if selected {
+        "·"
     } else {
-        Style::default().fg(TITLE)
+        " "
+    };
+    let marker_style = Style::default().fg(if selected { THEME.accent } else { THEME.muted });
+    let rank_style = Style::default().fg(if selected { THEME.accent } else { THEME.muted });
+    let title_style = if selected {
+        Style::default()
+            .fg(THEME.primary)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(THEME.text)
     };
 
     let title = Line::from(vec![
@@ -144,52 +220,43 @@ fn story_row(
     ]);
 
     let score = story.score.unwrap_or(0);
-    let author = story.by.as_deref().unwrap_or("unknown");
+    let source = story
+        .url
+        .as_deref()
+        .map(domain)
+        .unwrap_or_else(|| "news.ycombinator.com".into());
     let comments = story.descendants.unwrap_or(0);
-    let mut meta = format!(
-        " pts · {author} · {} · {comments} comments",
-        ago(story.time)
-    );
-    if let Some(url) = story.url.as_deref() {
-        let host = domain(url);
-        if !host.is_empty() {
-            meta.push_str(" · ");
-            meta.push_str(&host);
-        }
-    }
+    let age = ago(story.time);
+    let meta = if title_width < 48 {
+        format!(
+            "{} · {score} pts · {comments}c · {age}",
+            truncate(&source, title_width.saturating_sub(24).max(8))
+        )
+    } else {
+        format!("{source} · {score} pts · {comments} comments · {age}")
+    };
     let meta = Line::from(vec![
         Span::raw("       "),
         Span::styled(
-            score.to_string(),
-            Style::default().fg(if selected {
-                ORANGE
-            } else {
-                Color::Rgb(196, 112, 48)
-            }),
-        ),
-        Span::styled(
-            truncate(&meta, title_width.saturating_sub(score.to_string().len())),
-            Style::default().fg(DIM),
+            truncate(&meta, title_width),
+            Style::default().fg(THEME.muted),
         ),
     ]);
-
     let mut item = ListItem::new(vec![title, meta]);
     if selected {
-        item = item.style(Style::default().bg(SELECT_BG));
+        item = item.style(Style::default().bg(THEME.selected));
     }
     item
 }
 
-fn draw_comments(frame: &mut Frame, app: &mut App) {
-    let chunks = Layout::vertical([
-        Constraint::Length(3),
-        Constraint::Min(0),
-        Constraint::Length(2),
-    ])
-    .split(frame.area());
+fn draw_comments(frame: &mut Frame, app: &mut App, area: Rect) {
+    if app.feed().story().is_none() {
+        return;
+    }
+    let chunks = Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).split(area);
 
     let story = app.feed().story();
-    let can_open = story.is_some_and(|s| s.url.is_some());
+
     let width = chunks[0].width as usize;
     let title = story
         .map(|story| truncate(&story.title, width.saturating_sub(4)))
@@ -215,15 +282,26 @@ fn draw_comments(frame: &mut Frame, app: &mut App) {
     let header = Text::from(vec![
         Line::from(vec![
             Span::styled(
-                " ‹ ",
-                Style::default().fg(ORANGE).add_modifier(Modifier::BOLD),
+                if app.screen == Screen::Comments {
+                    " ▸ "
+                } else {
+                    "   "
+                },
+                Style::default()
+                    .fg(THEME.accent)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 title,
-                Style::default().fg(CREAM).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(THEME.primary)
+                    .add_modifier(Modifier::BOLD),
             ),
         ]),
-        Line::from(Span::styled(format!("   {meta}"), Style::default().fg(DIM))),
+        Line::from(Span::styled(
+            format!("   {meta}"),
+            Style::default().fg(THEME.muted),
+        )),
     ]);
     frame.render_widget(ruled(Paragraph::new(header), Borders::BOTTOM), chunks[0]);
 
@@ -254,27 +332,13 @@ fn draw_comments(frame: &mut Frame, app: &mut App) {
         let mut state = ScrollbarState::new(app.comment_line_count).position(app.comment_offset);
         frame.render_stateful_widget(
             Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                .thumb_style(Style::default().fg(ORANGE))
+                .thumb_style(Style::default().fg(THEME.accent))
                 .track_symbol(Some("│"))
-                .track_style(Style::default().fg(RULE)),
+                .track_style(Style::default().fg(THEME.rule)),
             bar_area,
             &mut state,
         );
     }
-
-    frame.render_widget(
-        ruled(
-            Paragraph::new(hints(&[
-                ("↑↓", "scroll", true),
-                ("esc", "stories", true),
-                ("o", "open", can_open),
-                ("r", "refresh", true),
-                ("q", "quit", true),
-            ])),
-            Borders::TOP,
-        ),
-        chunks[2],
-    );
 }
 
 fn render_comment_body(frame: &mut Frame, lines: Vec<Line<'static>>, offset: usize, area: Rect) {
@@ -296,8 +360,12 @@ fn comment_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     }
     let Some(branch) = app.branches.get(&story.id) else {
         lines.push(Line::from(Span::styled(
-            "  No comments on this story.",
-            Style::default().fg(DIM),
+            if story.kids.as_ref().is_some_and(|kids| !kids.is_empty()) {
+                "  …"
+            } else {
+                "  No comments on this story."
+            },
+            Style::default().fg(THEME.muted),
         )));
         return lines;
     };
@@ -317,11 +385,13 @@ fn comment_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                 Span::raw("  "),
                 Span::styled(
                     author.to_string(),
-                    Style::default().fg(ORANGE).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(THEME.author)
+                        .add_modifier(Modifier::BOLD),
                 ),
             ],
             vec![
-                Span::styled(when, Style::default().fg(FAINT)),
+                Span::styled(when, Style::default().fg(THEME.muted)),
                 Span::raw(" "),
             ],
             width,
@@ -330,9 +400,11 @@ fn comment_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         let body = comment_body(comment);
         let wrapped = wrap_text(&body, text_width);
         let body_style = if body == "[deleted]" {
-            Style::default().fg(FAINT).add_modifier(Modifier::ITALIC)
+            Style::default()
+                .fg(THEME.muted)
+                .add_modifier(Modifier::ITALIC)
         } else {
-            Style::default().fg(CREAM)
+            Style::default().fg(THEME.primary)
         };
         for line in wrapped {
             lines.push(Line::from(vec![
@@ -359,7 +431,7 @@ fn ruled(paragraph: Paragraph<'_>, borders: Borders) -> Paragraph<'_> {
     paragraph.block(
         Block::default()
             .borders(borders)
-            .border_style(Style::default().fg(RULE)),
+            .border_style(Style::default().fg(THEME.rule)),
     )
 }
 
@@ -367,14 +439,16 @@ fn hints(keys: &[(&str, &str, bool)]) -> Line<'static> {
     let mut spans = vec![Span::raw(" ")];
     for (index, (key, action, enabled)) in keys.iter().enumerate() {
         if index > 0 {
-            spans.push(Span::styled("   ", Style::default().fg(FAINT)));
+            spans.push(Span::styled("   ", Style::default().fg(THEME.muted)));
         }
         let key_style = if *enabled {
-            Style::default().fg(ORANGE).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(THEME.accent)
+                .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(FAINT)
+            Style::default().fg(THEME.muted)
         };
-        let action_style = Style::default().fg(if *enabled { DIM } else { FAINT });
+        let action_style = Style::default().fg(if *enabled { THEME.muted } else { THEME.muted });
         spans.push(Span::styled((*key).to_string(), key_style));
         spans.push(Span::styled(format!(" {action}"), action_style));
     }
