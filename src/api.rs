@@ -82,7 +82,11 @@ impl HnClient {
     }
 
     pub async fn stories(&self, feed: &str) -> reqwest::Result<Batch<Story>> {
-        let ids: Vec<i32> = self.get(&format!("{}stories", feed.to_lowercase())).await?;
+        let route = match feed {
+            "Jobs" => "jobstories".to_owned(),
+            name => format!("{}stories", name.to_lowercase()),
+        };
+        let ids: Vec<i32> = self.get(&route).await?;
         Ok(self.items(&ids[..ids.len().min(30)]).await)
     }
 
