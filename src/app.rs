@@ -294,9 +294,9 @@ impl App {
                 self.feeds[index].update(result);
                 if index == self.active {
                     if previous != self.feed().story().map(|story| story.id) {
+                        self.back();
                         self.selection_changed();
-                    }
-                    if self.screen == Screen::Comments {
+                    } else if self.screen == Screen::Comments || self.split {
                         self.request_discussion(false);
                     }
                 }
@@ -561,5 +561,98 @@ impl App {
             _ => {}
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn stories() -> Vec<Story> {
+        serde_json::from_str(
+            r#"[
+            {"id":1,"title":"A story","by":"first","url":"https://example.org/"},
+            {"id":2,"title":"Ask HN: Layout","by":"second","text":"Question","kids":[3]}
+        ]"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn filtering_and_refresh_follow_the_selected_story() {
+        let mut feed = Feed {
+            stories: stories(),
+            selected: 1,
+            ..Feed::default()
+        };
+        for query in ["SECOND", "layout", "", "EXAMPLE.ORG", "absent"] {
+            let selected = feed.story().map(|s| s.id);
+            feed.query = query.to_owned();
+            feed.restore_selection(selected);
+            let expected = match query {
+                "absent" => None,
+                "EXAMPLE.ORG" => Some(1),
+                _ => Some(2),
+            };
+            assert_eq!(feed.story().map(|s| s.id), expected);
+        }
+        feed.query.clear();
+        let mut items = stories();
+        items.reverse();
+        feed.update(Ok(Batch { items, failed: 0 }));
+        assert_eq!(feed.story().unwrap().id, 1);
+    }
+
+    #[test]
+    fn resize_and_mouse_keep_the_visible_story_and_fold_cached_replies() {
+        let mut app = App::new();
+        app.feeds[0].stories = stories();
+        for width in [85, 109, 110, 130] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+            assert_eq!(app.split, width >= 110);
+            assert_eq!(app.targets.comments.width > 0, width >= 110);
+        }
+        let mut click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 4,
+            row: app.targets.stories.y + 2,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.mouse(click);
+        assert_eq!(app.feed().story().unwrap().id, 2);
+        assert!(app.preview.is_some());
+        let comment: Comment =
+            serde_json::from_str(r#"{"id":3,"by":"reader","text":"Response","kids":[4]}"#).unwrap();
+        app.branches.insert(
+            2,
+            Branch {
+                ids: vec![3],
+                shown: 1,
+                comments: HashMap::from([(3, comment)]),
+                ..Branch::default()
+            },
+        );
+        app.branches.insert(
+            3,
+            Branch {
+                ids: vec![4],
+                shown: 1,
+                ..Branch::default()
+            },
+        );
+        app.screen = Screen::Comments;
+        let mut terminal = Terminal::new(TestBackend::new(110, 24)).unwrap();
+        terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+        click.column = app.targets.comments.x + 2;
+        click.row = app.targets.comments.y + 2;
+        app.mouse(click);
+        assert!(app.branches[&3].expanded);
+        app.key(KeyCode::Enter.into());
+        assert!(!app.branches[&3].expanded);
+        app.key(KeyCode::Esc.into());
+        assert_eq!(app.feed().story().unwrap().id, 2);
+        assert!(app.screen == Screen::Story);
     }
 }
