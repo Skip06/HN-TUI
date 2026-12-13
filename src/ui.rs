@@ -1,4 +1,5 @@
 use crate::api::{strip_html, time_ago};
+use crate::app::Action;
 use crate::app::{App, FEEDS, Screen};
 use ratatui::{
     Frame,
@@ -87,6 +88,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     } else {
         hints(&[
             ("j/k", "scroll", true),
+            ("enter", "replies", true),
             ("esc", "stories", true),
             ("f", "full", true),
             ("o", "open", can_open),
@@ -305,116 +307,167 @@ fn draw_comments(frame: &mut Frame, app: &mut App, area: Rect) {
     ]);
     frame.render_widget(ruled(Paragraph::new(header), Borders::BOTTOM), chunks[0]);
 
-    let body = chunks[1];
-    let lines = comment_lines(app, body.width as usize);
-    let viewport = body.height as usize;
-    let max_scroll = lines.len().saturating_sub(viewport);
-    app.comment_offset = app.comment_offset.min(max_scroll);
-    app.comment_viewport = viewport;
-    app.comment_line_count = lines.len();
-
-    let overflows = lines.len() > viewport && body.width > 1;
-    let bar_area = if overflows {
-        let split = Layout::horizontal([Constraint::Min(0), Constraint::Length(1)]).split(body);
-        // Rewrap one column narrower so the thumb does not cover the last glyph.
-        let lines = comment_lines(app, split[0].width as usize);
-        app.comment_line_count = lines.len();
-        let max_scroll = lines.len().saturating_sub(viewport);
-        app.comment_offset = app.comment_offset.min(max_scroll);
-        render_comment_body(frame, lines, app.comment_offset, split[0]);
-        Some(split[1])
-    } else {
-        render_comment_body(frame, lines, app.comment_offset, body);
-        None
-    };
-
-    if let Some(bar_area) = bar_area {
-        let mut state = ScrollbarState::new(app.comment_line_count).position(app.comment_offset);
+    let [body, bar] =
+        Layout::horizontal([Constraint::Min(0), Constraint::Length(1)]).areas(chunks[1]);
+    let mut lines = discussion_lines(app, body.width as usize);
+    let height = (body.height as usize).max(1);
+    app.comment_viewport = height;
+    app.cursor = app.cursor.min(lines.len().saturating_sub(1));
+    app.actions = lines.iter().map(|(_, action)| *action).collect();
+    // Scroll the selection into view while keeping a little reading context below it.
+    let margin = (height / 4).min(3);
+    app.comment_offset = app
+        .comment_offset
+        .clamp((app.cursor + 1 + margin).saturating_sub(height), app.cursor)
+        .min(lines.len().saturating_sub(height));
+    if app.screen == Screen::Comments
+        && let Some((line, _)) = lines.get_mut(app.cursor)
+    {
+        line.style = Style::default().bg(THEME.selected);
+        line.spans
+            .insert(0, Span::styled("▸", Style::default().fg(THEME.accent)));
+    }
+    if lines.len() > height {
+        let mut state = ScrollbarState::new(lines.len() - height + 1)
+            .position(app.comment_offset)
+            .viewport_content_length(height);
         frame.render_stateful_widget(
             Scrollbar::new(ScrollbarOrientation::VerticalRight)
                 .thumb_style(Style::default().fg(THEME.accent))
                 .track_symbol(Some("│"))
                 .track_style(Style::default().fg(THEME.rule)),
-            bar_area,
+            bar,
             &mut state,
         );
     }
+    for (row, (mut line, _)) in lines
+        .into_iter()
+        .skip(app.comment_offset)
+        .take(height)
+        .enumerate()
+    {
+        if app.screen != Screen::Comments || app.comment_offset + row != app.cursor {
+            line.spans.insert(0, Span::raw(" "));
+        }
+        frame.render_widget(line, Rect::new(body.x, body.y + row as u16, body.width, 1));
+    }
 }
 
-fn render_comment_body(frame: &mut Frame, lines: Vec<Line<'static>>, offset: usize, area: Rect) {
-    let offset = u16::try_from(offset).unwrap_or(u16::MAX);
-    frame.render_widget(Paragraph::new(Text::from(lines)).scroll((offset, 0)), area);
-}
+type DiscussionLine = (Line<'static>, Option<Action>);
 
-fn comment_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+fn discussion_lines(app: &App, width: usize) -> Vec<DiscussionLine> {
     let mut lines = Vec::new();
     let Some(story) = app.feed().story() else {
         return lines;
     };
-    let text_width = width.saturating_sub(4).max(1);
     if let Some(body) = &story.text {
-        for line in wrap_text(&strip_html(body), text_width) {
-            lines.push(Line::raw(format!("  {line}")));
+        for line in wrap_text(&strip_html(body), width.saturating_sub(3).max(1)) {
+            lines.push((
+                Line::styled(format!(" {line}"), Style::default().fg(THEME.primary)),
+                None,
+            ));
         }
-        lines.push(Line::raw(""));
+        lines.push((Line::raw(""), None));
     }
-    let Some(branch) = app.branches.get(&story.id) else {
-        lines.push(Line::from(Span::styled(
-            if story.kids.as_ref().is_some_and(|kids| !kids.is_empty()) {
-                "  …"
-            } else {
-                "  No comments on this story."
-            },
-            Style::default().fg(THEME.muted),
-        )));
-        return lines;
-    };
-    if branch.loading {
-        lines.push(Line::raw(format!("  {} Loading discussion…", spinner(app))));
-    } else if branch.failed > 0 {
-        lines.push(Line::raw(format!(
-            "  {} comments unavailable · r retry",
-            branch.failed
-        )));
-    }
-    for comment in &branch.comments {
-        let author = comment.by.as_deref().unwrap_or("[deleted]");
-        let when = ago(comment.time);
-        lines.push(spread(
-            vec![
-                Span::raw("  "),
-                Span::styled(
-                    author.to_string(),
-                    Style::default()
-                        .fg(THEME.author)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ],
-            vec![
-                Span::styled(when, Style::default().fg(THEME.muted)),
-                Span::raw(" "),
-            ],
-            width,
+    if story.kids.as_ref().is_none_or(Vec::is_empty) {
+        lines.push((
+            Line::styled(
+                " No comments on this story.",
+                Style::default().fg(THEME.muted),
+            ),
+            None,
         ));
-
-        let body = comment_body(comment);
-        let wrapped = wrap_text(&body, text_width);
-        let body_style = if body == "[deleted]" {
-            Style::default()
-                .fg(THEME.muted)
-                .add_modifier(Modifier::ITALIC)
-        } else {
-            Style::default().fg(THEME.primary)
-        };
-        for line in wrapped {
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(line, body_style),
-            ]));
-        }
-        lines.push(Line::raw(""));
+    } else if app.branches.contains_key(&story.id) {
+        append_branch(app, story.id, 0, width, &mut lines);
+    } else {
+        lines.push((Line::raw(" …"), None));
     }
     lines
+}
+
+fn append_branch(
+    app: &App,
+    parent: i32,
+    depth: usize,
+    width: usize,
+    lines: &mut Vec<DiscussionLine>,
+) {
+    let Some(branch) = app.branches.get(&parent) else {
+        return;
+    };
+    let indent = depth.min(5).min(width.saturating_sub(24) / 2);
+    let guides = format!(" {}", "│ ".repeat(indent));
+    let prefix = Span::styled(guides.clone(), Style::default().fg(THEME.rule));
+    let available = width.saturating_sub(3 + indent * 2).max(1);
+    for id in &branch.ids[..branch.shown] {
+        let Some(comment) = branch.comments.get(id) else {
+            continue;
+        };
+        let expanded = app.branches.get(id).is_some_and(|b| b.expanded);
+        let has_replies = !comment.kids.is_empty();
+        let action = has_replies.then_some(Action::Replies { parent, id: *id });
+        let replies = if has_replies {
+            format!(
+                "{} {}  ",
+                if expanded { "▾" } else { "▸" },
+                comment.kids.len()
+            )
+        } else {
+            String::new()
+        };
+        let author = comment.by.as_deref().unwrap_or("[deleted]");
+        let header = Line::from(vec![
+            prefix.clone(),
+            Span::styled(replies, Style::default().fg(THEME.accent)),
+            Span::styled(
+                author.to_owned(),
+                Style::default()
+                    .fg(THEME.author)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  ·  {}", ago(comment.time)),
+                Style::default().fg(THEME.muted),
+            ),
+        ]);
+        lines.push((header, action));
+        for text in wrap_text(&comment_body(comment), available) {
+            lines.push((
+                Line::from(vec![
+                    prefix.clone(),
+                    Span::styled(text, Style::default().fg(THEME.text)),
+                ]),
+                action,
+            ));
+        }
+        lines.push((Line::raw(""), action));
+        if expanded && has_replies {
+            append_branch(app, *id, depth + 1, width, lines);
+        }
+    }
+    if branch.loading {
+        lines.push((
+            Line::raw(format!("{guides}{} Loading discussion…", spinner(app))),
+            None,
+        ));
+    } else if branch.failed > 0 {
+        lines.push((
+            Line::styled(
+                format!("{guides}{} unavailable · enter retry", branch.failed),
+                Style::default().fg(THEME.accent),
+            ),
+            Some(Action::Retry(parent)),
+        ));
+    } else if branch.shown < branch.ids.len() {
+        let remaining = branch.ids.len() - branch.shown;
+        lines.push((
+            Line::styled(
+                format!("{guides}▸ Load more ({remaining} remaining)"),
+                Style::default().fg(THEME.accent),
+            ),
+            Some(Action::More(parent)),
+        ));
+    }
 }
 
 fn comment_body(comment: &crate::api::Comment) -> String {

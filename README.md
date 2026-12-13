@@ -6,7 +6,7 @@ A terminal-based [Hacker News](https://news.ycombinator.com/) reader built with 
 ## Features
 
 - Browse up to 30 stories per feed from **Top, New, Best, Ask, Show, and Jobs**
-- Read **top comments** on any story
+- Read threaded comments and original text posts. Replies load on demand in groups of ten
 - Open story links directly in your **default browser**
 - **Concurrent** story fetching for fast load times
 - Clean, scrollable TUI powered by [Ratatui](https://github.com/ratatui/ratatui)
@@ -21,7 +21,7 @@ At 110 columns or wider, pause on a story for 300 ms to preview the discussion. 
 | `1`–`6`, `←` / `→` | Switch feeds |
 | `Tab`, `h` / `l` | Toggle focus, focus stories / discussion |
 | `f` | Toggle full-screen discussion |
-| `Enter`   | View comments for a story     |
+| `Enter`   | Focus discussion, fold/unfold replies, load more or retry on the highlighted line     |
 | `o`       | Open story URL in browser     |
 | `Esc`     | Back to story list            |
 | `r`       | Refresh or retry the current view |

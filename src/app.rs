@@ -55,9 +55,20 @@ impl Feed {
 
 #[derive(Default)]
 pub struct Branch {
-    pub comments: Vec<Comment>,
+    pub ids: Vec<i32>,
+    pub shown: usize,
+    pub comments: HashMap<i32, Comment>,
+    pub expanded: bool,
+    pending_update: bool,
     pub loading: bool,
     pub failed: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    Replies { parent: i32, id: i32 },
+    More(i32),
+    Retry(i32),
 }
 
 enum Update {
@@ -75,7 +86,8 @@ pub struct App {
     pub branches: HashMap<i32, Branch>,
     pub comment_offset: usize,
     pub comment_viewport: usize,
-    pub comment_line_count: usize,
+    pub actions: Vec<Option<Action>>,
+    pub cursor: usize,
     pub page_size: usize,
     pub fullscreen: bool,
     pub split: bool,
@@ -96,7 +108,8 @@ impl App {
             branches: HashMap::new(),
             comment_offset: 0,
             comment_viewport: 0,
-            comment_line_count: 0,
+            actions: Vec::new(),
+            cursor: 0,
             page_size: 1,
             fullscreen: false,
             split: false,
@@ -132,23 +145,65 @@ impl App {
         });
     }
 
-    fn load_comments(&mut self, parent: i32, ids: &[i32], retry: bool) {
-        if ids.is_empty()
-            || self
-                .branches
-                .get(&parent)
-                .is_some_and(|b| b.loading || !retry)
-        {
+    fn load_comments(&mut self, parent: i32, ids: Vec<i32>, refresh: bool) {
+        let branch = self.branches.entry(parent).or_default();
+        branch.expanded = true;
+        let changed = branch.ids != ids;
+        if changed {
+            branch.pending_update = branch.loading;
+            branch.ids = ids;
+            branch.shown = branch.shown.max(10).min(branch.ids.len());
+            branch.comments.retain(|id, _| branch.ids.contains(id));
+        }
+        if refresh || changed {
+            self.fetch_page(parent, refresh);
+        }
+    }
+
+    fn fetch_page(&mut self, parent: i32, refresh: bool) {
+        let branch = self.branches.get_mut(&parent).unwrap();
+        if branch.loading {
             return;
         }
-        self.branches.entry(parent).or_default().loading = true;
-        let ids = ids.to_vec();
+        let ids: Vec<_> = branch.ids[..branch.shown]
+            .iter()
+            .copied()
+            .filter(|id| refresh || !branch.comments.contains_key(id))
+            .collect();
+        branch.failed = 0;
+        if ids.is_empty() {
+            return;
+        }
+        branch.loading = true;
         let client = self.client.clone();
         let sender = self.sender.clone();
         tokio::spawn(async move {
             let batch = client.items(&ids).await;
             let _ = sender.send(Update::Comments(parent, batch));
         });
+    }
+
+    fn activate(&mut self) {
+        match self.actions.get(self.cursor).copied().flatten() {
+            Some(Action::Replies { parent, id }) => {
+                if let Some(branch) = self.branches.get_mut(&id)
+                    && branch.expanded
+                {
+                    branch.expanded = false;
+                } else if let Some(comment) =
+                    self.branches.get(&parent).and_then(|b| b.comments.get(&id))
+                {
+                    self.load_comments(id, comment.kids.clone(), false);
+                }
+            }
+            Some(Action::More(parent)) => {
+                let branch = self.branches.get_mut(&parent).unwrap();
+                branch.shown = (branch.shown + 10).min(branch.ids.len());
+                self.fetch_page(parent, false);
+            }
+            Some(Action::Retry(parent)) => self.fetch_page(parent, true),
+            None => {}
+        }
     }
 
     fn select_feed(&mut self, index: usize) {
@@ -162,6 +217,7 @@ impl App {
 
     fn selection_changed(&mut self) {
         self.comment_offset = 0;
+        self.cursor = 0;
         self.preview = Some(Instant::now() + Duration::from_millis(300));
         if self.feed().story().is_none() {
             self.back();
@@ -185,7 +241,7 @@ impl App {
         if let Some(story) = self.feed().story() {
             let id = story.id;
             let kids = story.kids.clone().unwrap_or_default();
-            self.load_comments(id, &kids[..kids.len().min(10)], retry);
+            self.load_comments(id, kids, retry);
         }
     }
 
@@ -207,8 +263,13 @@ impl App {
                 let branch = self.branches.entry(parent).or_default();
                 branch.loading = false;
                 branch.failed = batch.failed;
-                if batch.failed == 0 || !batch.items.is_empty() {
-                    branch.comments = batch.items;
+                for comment in batch.items {
+                    if branch.ids.contains(&comment.id) {
+                        branch.comments.insert(comment.id, comment);
+                    }
+                }
+                if std::mem::take(&mut branch.pending_update) {
+                    self.fetch_page(parent, false);
                 }
             }
         }
@@ -237,10 +298,10 @@ impl App {
                 self.selection_changed();
             }
             Screen::Comments => {
-                let max = self
-                    .comment_line_count
-                    .saturating_sub(self.comment_viewport);
-                self.comment_offset = self.comment_offset.saturating_add_signed(delta).min(max);
+                self.cursor = self
+                    .cursor
+                    .saturating_add_signed(delta)
+                    .min(self.actions.len().saturating_sub(1));
             }
         }
     }
@@ -287,6 +348,7 @@ impl App {
                     KeyCode::Down | KeyCode::Char('j') => self.navigate(1),
                     KeyCode::Up | KeyCode::Char('k') => self.navigate(-1),
                     KeyCode::Enter if self.screen == Screen::Story => self.discussion(false),
+                    KeyCode::Enter => self.activate(),
                     KeyCode::Char(c @ '1'..='6') => self.select_feed(c as usize - '1' as usize),
                     KeyCode::Right => self.select_feed((self.active + 1) % FEEDS.len()),
                     KeyCode::Left => {
@@ -299,6 +361,14 @@ impl App {
                         self.fullscreen = !self.fullscreen;
                     }
                     KeyCode::Esc | KeyCode::Char('h') => self.back(),
+                    KeyCode::Char('r')
+                        if matches!(
+                            self.actions.get(self.cursor),
+                            Some(Some(Action::Retry(_)))
+                        ) && self.screen == Screen::Comments =>
+                    {
+                        self.activate()
+                    }
                     KeyCode::Char('r') if self.screen == Screen::Comments => self.discussion(true),
                     KeyCode::Char('r') => self.refresh(),
                     KeyCode::Char('o') => {
