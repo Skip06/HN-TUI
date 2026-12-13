@@ -35,13 +35,14 @@ fn draw_stories(frame: &mut Frame, app: &mut App) {
     .split(area);
 
     let visible = (chunks[1].height as usize / 2).max(1);
-    app.page_size = visible;
+    app.keep_visible(visible);
+    let feed = app.feed();
 
     let width = chunks[0].width as usize;
-    let pos = if app.stories.is_empty() {
+    let pos = if feed.stories.is_empty() {
         0
     } else {
-        app.selected_story + 1
+        feed.selected + 1
     };
     let header = spread(
         vec![
@@ -53,12 +54,12 @@ fn draw_stories(frame: &mut Frame, app: &mut App) {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw("  "),
-            Span::styled(app.feed.label().to_lowercase(), Style::default().fg(CREAM)),
+            Span::styled(crate::app::FEEDS[app.active], Style::default().fg(CREAM)),
         ],
         vec![
             Span::styled(pos.to_string(), Style::default().fg(ORANGE)),
             Span::styled(
-                format!(" / {} ", app.stories.len()),
+                format!(" / {} ", feed.stories.len()),
                 Style::default().fg(DIM),
             ),
         ],
@@ -66,7 +67,21 @@ fn draw_stories(frame: &mut Frame, app: &mut App) {
     );
     frame.render_widget(ruled(Paragraph::new(header), Borders::BOTTOM), chunks[0]);
 
-    if app.stories.is_empty() {
+    let mut list = chunks[1];
+    if feed.loading || feed.error.is_some() {
+        let status = if feed.loading {
+            format!(" {} Loading stories…", spinner(app))
+        } else {
+            format!(" {} · r retry", feed.error.as_deref().unwrap_or_default())
+        };
+        frame.render_widget(
+            Paragraph::new(status).style(Style::default().fg(ORANGE)),
+            list,
+        );
+        list.y += 1;
+        list.height = list.height.saturating_sub(1);
+    }
+    if feed.stories.is_empty() && !feed.loading && feed.error.is_none() {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 "  No stories loaded.",
@@ -76,20 +91,20 @@ fn draw_stories(frame: &mut Frame, app: &mut App) {
         );
     } else {
         let title_width = (chunks[1].width as usize).saturating_sub(7);
-        let items: Vec<ListItem> = app
+        let items: Vec<ListItem> = feed
             .stories
             .iter()
             .enumerate()
-            .skip(app.story_offset)
+            .skip(feed.offset)
             .take(visible)
-            .map(|(index, story)| story_row(index, story, index == app.selected_story, title_width))
+            .map(|(index, story)| story_row(index, story, index == feed.selected, title_width))
             .collect();
-        frame.render_widget(List::new(items), chunks[1]);
+        frame.render_widget(List::new(items), list);
     }
 
-    let can_open = app
+    let can_open = feed
         .stories
-        .get(app.selected_story)
+        .get(feed.selected)
         .and_then(|story| story.url.as_ref())
         .is_some();
     frame.render_widget(
@@ -98,6 +113,7 @@ fn draw_stories(frame: &mut Frame, app: &mut App) {
                 ("↑↓", "move", true),
                 ("enter", "comments", true),
                 ("o", "open", can_open),
+                ("r", "refresh", true),
                 ("q", "quit", true),
             ])),
             Borders::TOP,
@@ -172,7 +188,8 @@ fn draw_comments(frame: &mut Frame, app: &mut App) {
     ])
     .split(frame.area());
 
-    let story = app.stories.get(app.selected_story);
+    let story = app.feed().story();
+    let can_open = story.is_some_and(|s| s.url.is_some());
     let width = chunks[0].width as usize;
     let title = story
         .map(|story| truncate(&story.title, width.saturating_sub(4)))
@@ -245,13 +262,13 @@ fn draw_comments(frame: &mut Frame, app: &mut App) {
         );
     }
 
-    let can_open = story.and_then(|story| story.url.as_ref()).is_some();
     frame.render_widget(
         ruled(
             Paragraph::new(hints(&[
                 ("↑↓", "scroll", true),
                 ("esc", "stories", true),
                 ("o", "open", can_open),
+                ("r", "refresh", true),
                 ("q", "quit", true),
             ])),
             Borders::TOP,
@@ -266,16 +283,33 @@ fn render_comment_body(frame: &mut Frame, lines: Vec<Line<'static>>, offset: usi
 }
 
 fn comment_lines(app: &App, width: usize) -> Vec<Line<'static>> {
-    if app.comments.is_empty() {
-        return vec![Line::from(Span::styled(
+    let mut lines = Vec::new();
+    let Some(story) = app.feed().story() else {
+        return lines;
+    };
+    let text_width = width.saturating_sub(4).max(1);
+    if let Some(body) = &story.text {
+        for line in wrap_text(&strip_html(body), text_width) {
+            lines.push(Line::raw(format!("  {line}")));
+        }
+        lines.push(Line::raw(""));
+    }
+    let Some(branch) = app.branches.get(&story.id) else {
+        lines.push(Line::from(Span::styled(
             "  No comments on this story.",
             Style::default().fg(DIM),
-        ))];
+        )));
+        return lines;
+    };
+    if branch.loading {
+        lines.push(Line::raw(format!("  {} Loading discussion…", spinner(app))));
+    } else if branch.failed > 0 {
+        lines.push(Line::raw(format!(
+            "  {} comments unavailable · r retry",
+            branch.failed
+        )));
     }
-
-    let text_width = width.saturating_sub(4).max(1);
-    let mut lines = Vec::new();
-    for comment in &app.comments {
+    for comment in &branch.comments {
         let author = comment.by.as_deref().unwrap_or("[deleted]");
         let when = ago(comment.time);
         lines.push(spread(
@@ -452,4 +486,9 @@ fn push_hard_break(
         current.push(ch);
         *current_w += ch_w;
     }
+}
+
+fn spinner(app: &App) -> char {
+    let frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    frames[(app.started.elapsed().as_millis() / 100) as usize % frames.len()]
 }

@@ -1,199 +1,251 @@
-// so app will have 3 screen i: Story, ii: comments for a story, iii: help_popup
-//Designing for the render loop — thinking about "what does my UI need to read?"
-
-use crate::api::HnClient;
-use crate::api::{Comment, Story};
-use crate::ui::render;
-use futures::future::join_all;
-use open;
-use std::sync::Arc;
-
-use crossterm::{
-    event::{self, Event, KeyCode},
-    execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+use crate::api::{Batch, Comment, HnClient, Story};
+use crate::ui;
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use ratatui::DefaultTerminal;
+use std::{
+    collections::HashMap,
+    io,
+    sync::mpsc,
+    time::{Duration, Instant},
 };
-use ratatui::Terminal;
-use ratatui::prelude::CrosstermBackend;
-use std::io::stdout;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum Screen {
-    //these vals will be compared and passed along FNs so will impl some derive traits
     Story,
     Comments,
 }
 
-//so there will be some feeds like they have on the website
-#[derive(Debug, Clone, PartialEq)]
-pub enum Feed {
-    Top,
+pub const FEEDS: &[&str] = &["Top"];
+
+#[derive(Default)]
+pub struct Feed {
+    pub stories: Vec<Story>,
+    pub selected: usize,
+    pub offset: usize,
+    pub refreshed: Option<Instant>,
+    pub loading: bool,
+    pub error: Option<String>,
 }
 
 impl Feed {
-    pub fn label(&self) -> &str {
-        match self {
-            Feed::Top => "Top",
+    pub fn story(&self) -> Option<&Story> {
+        self.stories.get(self.selected)
+    }
+
+    fn update(&mut self, result: reqwest::Result<Batch<Story>>) {
+        self.loading = false;
+        let Ok(batch) = result else {
+            self.error = Some("Feed unavailable".into());
+            return;
+        };
+        self.error = (batch.failed > 0).then(|| format!("{} stories unavailable", batch.failed));
+        if batch.failed > 0 && batch.items.is_empty() {
+            return;
         }
+        let selected = self.story().map(|s| s.id);
+        self.stories = batch.items;
+        self.selected = self
+            .stories
+            .iter()
+            .position(|s| Some(s.id) == selected)
+            .unwrap_or(0);
+        self.refreshed = Some(Instant::now());
     }
 }
 
-//Every field in App answers one question:
-//"If I close the app and reopen it mid-session, what do I need to restore exactly where the user was?"
-// App is single owner of everything ur application needs
-#[derive(Debug, Clone)]
-pub struct App {
-    pub client: Arc<HnClient>, //shared ownership as this app runs forever say by main loop but fetching happens in background async task
-    pub stories: Vec<Story>,
-    pub screen: Screen, // which screen i am on
-    pub feed: Feed,
+#[derive(Default)]
+pub struct Branch {
     pub comments: Vec<Comment>,
-    pub selected_story: usize,
-    pub story_offset: usize, // these are needed for scrolling
+    pub loading: bool,
+    pub failed: usize,
+}
+
+enum Update {
+    Feed(usize, reqwest::Result<Batch<Story>>),
+    Comments(i32, Batch<Comment>),
+}
+
+pub struct App {
+    client: HnClient,
+    sender: mpsc::Sender<Update>,
+    receiver: mpsc::Receiver<Update>,
+    feeds: [Feed; FEEDS.len()],
+    pub active: usize,
+    pub screen: Screen,
+    pub branches: HashMap<i32, Branch>,
     pub comment_offset: usize,
     pub comment_viewport: usize,
     pub comment_line_count: usize,
     pub page_size: usize,
+    pub started: Instant,
 }
-
-//now gonna put initialized vals for these so constructor
 
 impl App {
     pub fn new() -> Self {
+        let (sender, receiver) = mpsc::channel();
         Self {
-            client: Arc::new(HnClient::new()),
-            stories: vec![],
+            client: HnClient::new(),
+            sender,
+            receiver,
+            feeds: std::array::from_fn(|_| Feed::default()),
+            active: 0,
             screen: Screen::Story,
-            feed: Feed::Top,
-            comments: vec![],
-            selected_story: 0,
-            story_offset: 0,
+            branches: HashMap::new(),
             comment_offset: 0,
             comment_viewport: 0,
             comment_line_count: 0,
-            page_size: 30,
+            page_size: 1,
+            started: Instant::now(),
         }
     }
 
-    pub async fn run(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        let top_ids = self.client.fetch_top_stories().await?; // its a async funtion
+    pub fn feed(&self) -> &Feed {
+        &self.feeds[self.active]
+    }
 
-        // current fetch is sequential — fetching story 1, waiting, fetching story 2, 30 sequential HTTP requests is slow.
-        //The fix is concurrent fetching — fire all requests at the same time and wait for all of them together. This is what futures::join_all does.
+    pub fn run(&mut self) -> io::Result<()> {
+        let mut terminal = ratatui::init();
+        let result = self.event_loop(&mut terminal);
+        ratatui::restore();
+        result
+    }
 
-        // for id in &top_ids[..25] {  // slice so borrowing
-        //     // we are borrowing then iterating
-        //     let story = self.client.fetch_story(*id).await?; // as id is currently &i64
-        //     self.stories.push(story);
+    fn refresh(&mut self) {
+        let index = self.active;
+        let feed = &mut self.feeds[index];
+        if feed.loading {
+            return;
+        }
+        feed.loading = true;
+        feed.error = None;
+        let sender = self.sender.clone();
+        let client = self.client.clone();
+        tokio::spawn(async move {
+            let result = client.stories(FEEDS[index]).await;
+            let _ = sender.send(Update::Feed(index, result));
+        });
+    }
 
-        // }
+    fn load_comments(&mut self, parent: i32, ids: &[i32], retry: bool) {
+        if ids.is_empty()
+            || self
+                .branches
+                .get(&parent)
+                .is_some_and(|b| b.loading || !retry)
+        {
+            return;
+        }
+        self.branches.entry(parent).or_default().loading = true;
+        let ids = ids.to_vec();
+        let client = self.client.clone();
+        let sender = self.sender.clone();
+        tokio::spawn(async move {
+            let batch = client.items(&ids).await;
+            let _ = sender.send(Update::Comments(parent, batch));
+        });
+    }
 
-        let futures: Vec<_> = top_ids
-            .iter()
-            .take(30)
-            .map(|&id| self.client.fetch_story(id.try_into().unwrap())) // try_into() performs the conversion to req type and returns a result.
-            .collect();
+    fn discussion(&mut self, retry: bool) {
+        if let Some(story) = self.feed().story() {
+            let id = story.id;
+            let kids = story.kids.clone().unwrap_or_default();
+            self.load_comments(id, &kids[..kids.len().min(10)], retry);
+            self.screen = Screen::Comments;
+        }
+    }
 
-        let results: Vec<Result<Story, Box<dyn std::error::Error>>> = join_all(futures).await; //Example result:Ok(story1),Ok(story2),Err(network_error), Ok(story4)]
-
-        self.stories = results.into_iter().filter_map(|r| r.ok()).collect(); // r.ok() => Result to Option => Ok(story1); → Some(story1)Err(error) → None
-        // filter_map removes NOne//
-
-        enable_raw_mode()?;
-        execute!(stdout(), EnterAlternateScreen)?;
-
-        //creating terminal with crossterm Backend
-        let backend = CrosstermBackend::new(stdout()); // stdout and stderr are the writer o/p stream
-        let mut terminal = Terminal::new(backend)?;
-
-        // event loop runs forever until manually broken
-        let result = loop {
-            // terminal.draw takes a closure (an anonymous function).
-            // It passes a 'frame' into that function so we can draw on it.
-            // We wrap render in a closure so we can also pass app into it.
-            terminal.draw(|frame| render(frame, self))?;
-
-            // event::read() blocks until the user does something (key press, mouse, resize etc.)
-            if let Event::Key(key) = event::read()? {
-                match key.code {
-                    KeyCode::Char('q') => {
-                        break Ok(());
-                    }
-                    KeyCode::Down => match self.screen {
-                        Screen::Story => {
-                            let max = self.stories.len().saturating_sub(1);
-                            if self.selected_story < max {
-                                self.selected_story += 1;
-                                if self.selected_story >= self.story_offset + self.page_size {
-                                    self.story_offset += 1
-                                }
-                            }
-                        }
-                        Screen::Comments => {
-                            let max = self
-                                .comment_line_count
-                                .saturating_sub(self.comment_viewport);
-                            if self.comment_offset < max {
-                                self.comment_offset += 1;
-                            }
-                        }
-                    },
-                    KeyCode::Up => match self.screen {
-                        Screen::Story => {
-                            if self.selected_story > 0 {
-                                self.selected_story -= 1;
-                                if self.selected_story < self.story_offset {
-                                    self.story_offset = self.story_offset.saturating_sub(1);
-                                }
-                            }
-                        }
-                        Screen::Comments => {
-                            self.comment_offset = self.comment_offset.saturating_sub(1);
-                        }
-                    },
-                    KeyCode::Enter if self.screen == Screen::Story => {
-                        let Some(story) = self.stories.get(self.selected_story) else {
-                            continue;
-                        };
-                        let kid_ids = story.kids.clone().unwrap_or_default();
-
-                        self.comments.clear();
-                        self.comment_offset = 0;
-
-                        if !kid_ids.is_empty() {
-                            let futures: Vec<_> = kid_ids
-                                .iter()
-                                .take(10)
-                                .map(|&id| self.client.fetch_comment(id))
-                                .collect();
-
-                            let results: Vec<Result<Comment, Box<dyn std::error::Error>>> =
-                                join_all(futures).await;
-
-                            self.comments = results.into_iter().filter_map(|r| r.ok()).collect();
-                        }
-
-                        self.screen = Screen::Comments;
-                    }
-                    KeyCode::Esc => {
-                        self.screen = Screen::Story;
-                    }
-                    KeyCode::Char('o') => {
-                        if let Some(story) = self.stories.get(self.selected_story) {
-                            if let Some(url) = &story.url {
-                                let _ = open::that(url); // open the url in default browser
-                            }
-                        }
-                    }
-                    _ => {} // handles keycode for the rest
+    fn apply(&mut self, update: Update) {
+        match update {
+            Update::Feed(index, result) => self.feeds[index].update(result),
+            Update::Comments(parent, batch) => {
+                let branch = self.branches.entry(parent).or_default();
+                branch.loading = false;
+                branch.failed = batch.failed;
+                if batch.failed == 0 || !batch.items.is_empty() {
+                    branch.comments = batch.items;
                 }
             }
-        };
+        }
+    }
 
-        // always clean up terminal before returning, even on error
-        disable_raw_mode()?;
-        execute!(stdout(), LeaveAlternateScreen)?;
+    pub fn keep_visible(&mut self, page_size: usize) {
+        self.page_size = page_size.max(1);
+        let feed = &mut self.feeds[self.active];
+        feed.offset = feed
+            .offset
+            .min(feed.stories.len().saturating_sub(self.page_size))
+            .clamp(
+                (feed.selected + 1).saturating_sub(self.page_size),
+                feed.selected,
+            );
+    }
 
-        result
+    fn navigate(&mut self, delta: isize) {
+        match self.screen {
+            Screen::Story => {
+                let feed = &mut self.feeds[self.active];
+                feed.selected = feed
+                    .selected
+                    .saturating_add_signed(delta)
+                    .min(feed.stories.len().saturating_sub(1));
+                self.comment_offset = 0;
+            }
+            Screen::Comments => {
+                let max = self
+                    .comment_line_count
+                    .saturating_sub(self.comment_viewport);
+                self.comment_offset = self.comment_offset.saturating_add_signed(delta).min(max);
+            }
+        }
+    }
+
+    fn event_loop(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
+        self.refresh();
+        let mut dirty = true;
+        let mut last_draw = Instant::now();
+        loop {
+            while let Ok(update) = self.receiver.try_recv() {
+                self.apply(update);
+                dirty = true;
+            }
+            let loading = self.feed().loading || self.branches.values().any(|b| b.loading);
+            let interval = if loading {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_secs(10)
+            };
+            if dirty || last_draw.elapsed() >= interval {
+                terminal.draw(|frame| ui::render(frame, self))?;
+                last_draw = Instant::now();
+                dirty = false;
+            }
+            if !event::poll(if loading {
+                Duration::from_millis(50)
+            } else {
+                interval
+            })? {
+                continue;
+            }
+            dirty = true;
+            if let Event::Key(key) = event::read()?
+                && key.kind != KeyEventKind::Release
+            {
+                match key.code {
+                    KeyCode::Char('q') => return Ok(()),
+                    KeyCode::Down => self.navigate(1),
+                    KeyCode::Up => self.navigate(-1),
+                    KeyCode::Enter if self.screen == Screen::Story => self.discussion(false),
+                    KeyCode::Esc => self.screen = Screen::Story,
+                    KeyCode::Char('r') if self.screen == Screen::Comments => self.discussion(true),
+                    KeyCode::Char('r') => self.refresh(),
+                    KeyCode::Char('o') => {
+                        if let Some(url) = self.feed().story().and_then(|s| s.url.as_ref()) {
+                            let _ = open::that_detached(url);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }

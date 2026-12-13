@@ -2,6 +2,9 @@ use serde::Deserialize;
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct Comment {
+    pub id: i32,
+    #[serde(default)]
+    pub kids: Vec<i32>,
     pub by: Option<String>,
     pub text: Option<String>,
     pub time: Option<i32>,
@@ -11,7 +14,9 @@ pub struct Comment {
 
 #[derive(Deserialize, Debug, Clone)]
 pub struct Story {
-    pub by: Option<String>, // this part might be empty so to handle NULL-> Option
+    pub id: i32,
+    pub text: Option<String>,
+    pub by: Option<String>,
     pub descendants: Option<i32>,
     pub kids: Option<Vec<i32>>,
     pub score: Option<i32>,
@@ -42,64 +47,58 @@ pub fn time_ago(unix_timestamp: i32) -> String {
     }
 }
 
-//Why a struct instead of free functions? Because reqwest::Client manages a connection pool internally — you want to create it once and reuse it, not make a new one per request
-//If something is expensive to create and safe to reuse — create it once, wrap it in a struct, pass the struct around
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HnClient {
-    //learned::wrap external resources in a struct, expose behavior through methods.
-    client: reqwest::Client, // the internal connection pool lives here  as the struct owns the client
+    client: reqwest::Client,
 }
 
 impl HnClient {
     pub fn new() -> Self {
         Self {
-            client: reqwest::Client::new(), // created a new client using the constructor
+            client: reqwest::Client::new(),
         }
     }
 
-    //.send() => if making a single req in a script we dont require it .
-    // When you use a persistent reqwest::Client, calling .get() only returns a RequestBuilder. This allows you to chain more settings (like headers or query parameters) before finally triggering the network call with .send()
-
-    pub async fn fetch_top_stories(&self) -> Result<Vec<i64>, Box<dyn std::error::Error>> {
-        //either vector of ids or error
-        let ids: Vec<i64> = self
-            .client
-            .get("https://hacker-news.firebaseio.com/v0/topstories.json")
+    async fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> reqwest::Result<T> {
+        self.client
+            .get(format!("https://hacker-news.firebaseio.com/v0/{path}.json"))
+            .timeout(std::time::Duration::from_secs(15))
             .send()
             .await?
+            .error_for_status()?
             .json()
-            .await?;
-        Ok(ids)
+            .await
     }
 
-    pub async fn fetch_story(&self, id: i32) -> Result<Story, Box<dyn std::error::Error>> {
-        let story: Story = self
-            .client
-            .get(format!(
-                "https://hacker-news.firebaseio.com/v0/item/{}.json",
-                id
-            ))
-            .send()
-            .await?
-            .json()
-            .await?;
-        Ok(story)
+    pub async fn stories(&self, feed: &str) -> reqwest::Result<Batch<Story>> {
+        let ids: Vec<i32> = self.get(&format!("{}stories", feed.to_lowercase())).await?;
+        Ok(self.items(&ids[..ids.len().min(30)]).await)
     }
 
-    //now will fetch the comments useing kids field of selected_stories
-    pub async fn fetch_comment(&self, id: i32) -> Result<Comment, Box<dyn std::error::Error>> {
-        let comment: Comment = self
-            .client
-            .get(format!(
-                "https://hacker-news.firebaseio.com/v0/item/{}.json",
-                id
-            ))
-            .send()
-            .await?
-            .json()
-            .await?;
-        Ok(comment)
+    pub async fn items<T: serde::de::DeserializeOwned>(&self, ids: &[i32]) -> Batch<T> {
+        use futures::{StreamExt, stream};
+        let mut requests = stream::iter(
+            ids.iter()
+                .copied()
+                .map(|id| async move { self.get::<T>(&format!("item/{id}")).await }),
+        )
+        .buffered(12);
+
+        let mut items = Vec::new();
+        let mut failed = 0;
+        while let Some(result) = requests.next().await {
+            match result {
+                Ok(item) => items.push(item),
+                Err(_) => failed += 1,
+            }
+        }
+        Batch { items, failed }
     }
+}
+
+pub struct Batch<T> {
+    pub items: Vec<T>,
+    pub failed: usize,
 }
 
 pub fn strip_html(s: &str) -> String {

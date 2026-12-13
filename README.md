@@ -19,6 +19,7 @@ A terminal-based [Hacker News](https://news.ycombinator.com/) reader built with 
 | `Enter`   | View comments for a story     |
 | `o`       | Open story URL in browser     |
 | `Esc`     | Back to story list            |
+| `r`       | Refresh or retry the current view |
 | `q`       | Quit                          |
 
 ## Tech Stack
