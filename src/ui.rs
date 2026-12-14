@@ -83,7 +83,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     } else {
         draw_comments(frame, app, body);
     }
-    let can_open = app.feed().story().is_some_and(|s| s.url.is_some());
+    let can_open = app.story().is_some_and(|s| s.url.is_some());
     let keys = if app.editing {
         hints(
             footer.width,
@@ -237,8 +237,8 @@ fn draw_header(frame: &mut Frame, app: &mut App, area: Rect) {
 
 fn draw_stories(frame: &mut Frame, app: &mut App, mut list: Rect) {
     let feed = app.feed();
-    if feed.loading || feed.error.is_some() {
-        let status = if feed.loading {
+    if feed.loading.is_some() || feed.error.is_some() {
+        let status = if feed.loading.is_some() {
             format!(" {} Loading stories…", spinner(app))
         } else {
             format!(" {} · r retry", feed.error.as_deref().unwrap_or_default())
@@ -252,7 +252,7 @@ fn draw_stories(frame: &mut Frame, app: &mut App, mut list: Rect) {
     }
     if app.editing || !feed.query.is_empty() {
         let suffix = if app.editing { "▏" } else { "" };
-        let count = feed.visible().count();
+        let count = app.visible_stories().count();
         let query = format!(" / {}{suffix}  ·  {count} matches", feed.query);
         frame.render_widget(Line::styled(query, Style::default().fg(THEME.accent)), list);
         list.y += 1;
@@ -262,7 +262,7 @@ fn draw_stories(frame: &mut Frame, app: &mut App, mut list: Rect) {
     let visible = (list.height as usize / 2).max(1);
     app.keep_visible(visible);
     let feed = app.feed();
-    if feed.story().is_none() && !feed.loading && feed.error.is_none() {
+    if app.story().is_none() && feed.loading.is_none() && feed.error.is_none() {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 if feed.query.is_empty() {
@@ -276,8 +276,8 @@ fn draw_stories(frame: &mut Frame, app: &mut App, mut list: Rect) {
         );
     } else {
         let title_width = (list.width as usize).saturating_sub(7);
-        let items: Vec<ListItem> = feed
-            .visible()
+        let items: Vec<ListItem> = app
+            .visible_stories()
             .enumerate()
             .skip(feed.offset)
             .take(visible)
@@ -368,7 +368,7 @@ fn story_row(
 }
 
 fn draw_comments(frame: &mut Frame, app: &mut App, area: Rect) {
-    let Some(selected) = app.feed().story() else {
+    let Some(selected) = app.story() else {
         return;
     };
     let root = selected.id;
@@ -526,7 +526,7 @@ fn discussion_lines(
     anchors: &mut Vec<(i32, usize)>,
 ) -> Vec<DiscussionLine> {
     let mut lines = Vec::new();
-    let Some(story) = app.feed().story() else {
+    let Some(story) = app.story() else {
         return lines;
     };
     if let Some(body) = &story.text {

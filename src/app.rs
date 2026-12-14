@@ -20,55 +20,77 @@ pub enum Screen {
 
 pub const FEEDS: &[&str] = &["Top", "New", "Best", "Ask", "Show", "Jobs"];
 
+struct CachedStory {
+    story: Story,
+    request: u64,
+}
+
 #[derive(Default)]
 pub struct Feed {
-    stories: Vec<Story>,
+    ids: Vec<i32>,
     pub query: String,
     pub selected: usize,
     pub offset: usize,
     pub refreshed: Option<Instant>,
-    pub loading: bool,
+    pub loading: Option<u64>,
     pub error: Option<String>,
 }
 
 impl Feed {
-    pub fn story(&self) -> Option<&Story> {
-        self.visible().nth(self.selected)
+    fn story<'a>(&self, stories: &'a HashMap<i32, CachedStory>) -> Option<&'a Story> {
+        self.visible(stories).nth(self.selected)
     }
 
-    pub fn visible(&self) -> impl Iterator<Item = &Story> {
+    fn visible<'a>(
+        &self,
+        stories: &'a HashMap<i32, CachedStory>,
+    ) -> impl Iterator<Item = &'a Story> {
         let query = self.query.to_lowercase();
-        self.stories.iter().filter(move |story| {
-            query.is_empty()
-                || story.title.to_lowercase().contains(&query)
-                || story
-                    .by
-                    .as_ref()
-                    .is_some_and(|by| by.to_lowercase().contains(&query))
-                || story.domain().to_lowercase().contains(&query)
-        })
+        self.ids
+            .iter()
+            .map(|id| &stories[id].story)
+            .filter(move |story| {
+                query.is_empty()
+                    || story.title.to_lowercase().contains(&query)
+                    || story
+                        .by
+                        .as_ref()
+                        .is_some_and(|by| by.to_lowercase().contains(&query))
+                    || story.domain().to_lowercase().contains(&query)
+            })
     }
 
-    fn restore_selection(&mut self, selected: Option<i32>) {
-        let index = self.visible().position(|s| Some(s.id) == selected);
+    fn restore_selection(&mut self, stories: &HashMap<i32, CachedStory>, selected: Option<i32>) {
+        let index = self.visible(stories).position(|s| Some(s.id) == selected);
         self.selected = index.unwrap_or_default();
     }
 
-    fn update(&mut self, result: reqwest::Result<Batch<Story>>) {
-        self.loading = false;
+    fn update(&mut self, result: reqwest::Result<Batch<Story>>) -> Option<Vec<Story>> {
+        self.loading = None;
         let Ok(batch) = result else {
             self.error = Some("Feed unavailable".into());
-            return;
+            return None;
         };
         let missing = batch.failed.len() + batch.unavailable.len();
         self.error = (missing > 0).then(|| format!("{missing} stories unavailable"));
         if missing > 0 && batch.items.is_empty() {
-            return;
+            return None;
         }
-        let selected = self.story().map(|s| s.id);
-        self.stories = batch.items;
-        self.restore_selection(selected);
+        self.ids = batch.items.iter().map(|story| story.id).collect();
         self.refreshed = Some(Instant::now());
+        Some(batch.items)
+    }
+}
+
+pub struct CommentRequest {
+    id: u64,
+    mode: Fetch,
+    task: tokio::task::AbortHandle,
+}
+
+impl Drop for CommentRequest {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -79,13 +101,13 @@ pub struct Branch {
     pub comments: HashMap<i32, Comment>,
     pub expanded: bool,
     root: i32,
-    pub loading: Option<u64>,
+    pub loading: Option<CommentRequest>,
     pub refreshing: Option<u64>,
     pub failed: HashSet<i32>,
     pub unavailable: HashSet<i32>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Fetch {
     Missing,
     Retry,
@@ -120,9 +142,10 @@ pub enum Action {
 }
 
 enum Update {
-    Feed(usize, reqwest::Result<Batch<Story>>),
+    Feed(usize, u64, reqwest::Result<Batch<Story>>),
     Story(i32, u64, reqwest::Result<Story>),
-    Comments(i32, u64, Fetch, Batch<Comment>),
+    Comments(i32, u64, Batch<Comment>),
+    ArticleOpened(i32, i32, io::Result<()>),
     HistoryError,
 }
 
@@ -131,6 +154,7 @@ pub struct App {
     sender: mpsc::Sender<Update>,
     receiver: mpsc::Receiver<Update>,
     feeds: [Feed; FEEDS.len()],
+    stories: HashMap<i32, CachedStory>,
     pub active: usize,
     pub screen: Screen,
     pub branches: HashMap<i32, Branch>,
@@ -160,6 +184,7 @@ impl App {
             sender,
             receiver,
             feeds: std::array::from_fn(|_| Feed::default()),
+            stories: HashMap::new(),
             active: 0,
             screen: Screen::Story,
             branches: HashMap::new(),
@@ -186,6 +211,14 @@ impl App {
         &self.feeds[self.active]
     }
 
+    pub fn story(&self) -> Option<&Story> {
+        self.feed().story(&self.stories)
+    }
+
+    pub fn visible_stories(&self) -> impl Iterator<Item = &Story> {
+        self.feed().visible(&self.stories)
+    }
+
     pub fn run(&mut self) -> io::Result<()> {
         let sender = self.sender.clone();
         self.history = crate::history::History::load(move || {
@@ -202,16 +235,18 @@ impl App {
     fn refresh(&mut self) {
         let index = self.active;
         let feed = &mut self.feeds[index];
-        if feed.loading {
+        if feed.loading.is_some() {
             return;
         }
-        feed.loading = true;
+        self.next_request += 1;
+        let request = self.next_request;
+        feed.loading = Some(request);
         feed.error = None;
         let sender = self.sender.clone();
         let client = self.client.clone();
         tokio::spawn(async move {
             let result = client.stories(FEEDS[index]).await;
-            let _ = sender.send(Update::Feed(index, result));
+            let _ = sender.send(Update::Feed(index, request, result));
         });
     }
 
@@ -232,13 +267,19 @@ impl App {
         }
     }
 
-    fn load_comments(&mut self, root: i32, parent: i32, ids: Vec<i32>, mode: Fetch) {
+    fn load_comments(&mut self, root: i32, parent: i32, ids: Vec<i32>, mut mode: Fetch) {
         let branch = self.branches.entry(parent).or_default();
         branch.root = root;
         branch.expanded = true;
         if branch.ids != ids {
-            // Supersede the old request. Its result may still be in the channel.
-            branch.loading = None;
+            // Cancel the old batch, retaining refresh intent when the page's IDs change.
+            if branch
+                .loading
+                .take()
+                .is_some_and(|load| load.mode == Fetch::Refresh)
+            {
+                mode = Fetch::Refresh;
+            }
             let old_shown = branch.shown;
             let old_ids = std::mem::replace(&mut branch.ids, ids);
             branch.shown = old_shown.max(10).min(branch.ids.len());
@@ -272,13 +313,17 @@ impl App {
         }
         self.next_request += 1;
         let request = self.next_request;
-        branch.loading = Some(request);
         self.view.invalidate(branch.root);
         let client = self.client.clone();
         let sender = self.sender.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let batch = client.items(&ids).await;
-            let _ = sender.send(Update::Comments(parent, request, mode, batch));
+            let _ = sender.send(Update::Comments(parent, request, batch));
+        });
+        branch.loading = Some(CommentRequest {
+            id: request,
+            mode,
+            task: task.abort_handle(),
         });
     }
 
@@ -321,7 +366,7 @@ impl App {
         self.comment_offset = 0;
         self.cursor = 0;
         self.preview = Some(Instant::now() + Duration::from_millis(300));
-        if self.feed().story().is_none() {
+        if self.story().is_none() {
             self.back();
         }
     }
@@ -331,19 +376,34 @@ impl App {
         self.fullscreen = false;
     }
 
-    fn record_visit(&mut self) {
-        if let Some(story) = self.feed().story() {
+    fn record_visit(&mut self, id: i32, count: i32) {
+        if self.history.previous(id) != Some(count) {
+            self.history.record(id, count);
+        }
+    }
+
+    fn open_article(&mut self) {
+        if let Some(story) = self.story()
+            && let Some(url) = story.url.clone()
+        {
             let (id, count) = (story.id, story.descendants.unwrap_or(0));
-            if self.history.previous(id) != Some(count) {
-                self.history.record(id, count);
+            let sender = self.sender.clone();
+            // A launcher may block, including after the TUI exits.
+            if std::thread::Builder::new()
+                .spawn(move || {
+                    let _ = sender.send(Update::ArticleOpened(id, count, open::that(url)));
+                })
+                .is_err()
+            {
+                self.notice = Some("Could not open article");
             }
         }
     }
 
     fn discussion(&mut self) {
-        if self.feed().story().is_some() {
+        if let Some(story) = self.story() {
             if self.screen == Screen::Story {
-                self.record_visit();
+                self.record_visit(story.id, story.descendants.unwrap_or(0));
             }
             self.screen = Screen::Comments;
             self.request_discussion();
@@ -352,7 +412,7 @@ impl App {
 
     fn request_discussion(&mut self) {
         self.preview = None;
-        if let Some(story) = self.feed().story() {
+        if let Some(story) = self.story() {
             let id = story.id;
             let kids = story.kids.clone().unwrap_or_default();
             self.touch_discussion(id);
@@ -361,18 +421,26 @@ impl App {
     }
 
     fn refresh_discussion(&mut self) {
-        let Some(id) = self.feed().story().map(|story| story.id) else {
+        let Some(id) = self.story().map(|story| story.id) else {
             return;
         };
-        let Some(branch) = self.branches.get_mut(&id) else {
+        let Some(root) = self.branches.get(&id) else {
             return;
         };
-        if branch.refreshing.is_some() {
+        if root.refreshing.is_some()
+            || self.branches.values().any(|branch| {
+                branch.root == id
+                    && branch
+                        .loading
+                        .as_ref()
+                        .is_some_and(|load| load.mode == Fetch::Refresh)
+            })
+        {
             return;
         }
         self.next_request += 1;
         let request = self.next_request;
-        branch.refreshing = Some(request);
+        self.branches.get_mut(&id).unwrap().refreshing = Some(request);
         self.view.invalidate(id);
         let client = self.client.clone();
         let sender = self.sender.clone();
@@ -390,36 +458,30 @@ impl App {
         }
         branch.refreshing = None;
         self.view.invalidate(id);
-        let Ok(story) = result else {
-            if self.feed().story().is_some_and(|s| s.id == id) {
+        let Some(story) = result.ok().filter(|story| story.id == id) else {
+            if self.story().is_some_and(|s| s.id == id) {
                 self.notice = Some("Discussion unavailable · r retry");
             }
             return;
         };
-        let selected = self.feed().story().map(|s| s.id);
-        for feed in &mut self.feeds {
-            let previous = feed.story().map(|s| s.id);
-            if let Some(cached) = feed.stories.iter_mut().find(|s| s.id == id) {
-                *cached = story.clone();
-                feed.restore_selection(previous);
-            }
+        let selected = self.selections();
+        self.cache_story(request, story);
+        self.restore_selections(selected);
+        if self.story().is_some_and(|story| story.id == id) && self.screen == Screen::Comments {
+            self.record_visit(id, self.stories[&id].story.descendants.unwrap_or(0));
         }
-        if selected != self.feed().story().map(|s| s.id) {
-            self.back();
-            self.selection_changed();
-        } else if selected == Some(id) && self.screen == Screen::Comments {
-            self.record_visit();
-        }
-        self.load_comments(id, id, story.kids.unwrap_or_default(), Fetch::Refresh);
+        let kids = self.stories[&id].story.kids.clone().unwrap_or_default();
+        self.load_comments(id, id, kids, Fetch::Refresh);
     }
 
-    fn apply_comments(&mut self, parent: i32, request: u64, mode: Fetch, batch: Batch<Comment>) {
+    fn apply_comments(&mut self, parent: i32, request: u64, batch: Batch<Comment>) {
         let Some(branch) = self.branches.get_mut(&parent) else {
             return;
         };
-        if branch.loading != Some(request) {
+        let Some(load) = branch.loading.as_ref().filter(|load| load.id == request) else {
             return;
-        }
+        };
+        let mode = load.mode;
         branch.loading = None;
         let root = branch.root;
         self.view.invalidate(root);
@@ -461,26 +523,76 @@ impl App {
         }
     }
 
+    fn cache_story(&mut self, request: u64, story: Story) {
+        if self
+            .stories
+            .get(&story.id)
+            .is_none_or(|cached| cached.request < request)
+        {
+            self.view.invalidate(story.id);
+            self.stories
+                .insert(story.id, CachedStory { story, request });
+        }
+    }
+
+    fn selections(&self) -> [Option<i32>; FEEDS.len()] {
+        std::array::from_fn(|i| self.feeds[i].story(&self.stories).map(|story| story.id))
+    }
+
+    fn restore_selections(&mut self, selected: [Option<i32>; FEEDS.len()]) {
+        for (feed, id) in self.feeds.iter_mut().zip(selected) {
+            feed.restore_selection(&self.stories, id);
+        }
+        if selected[self.active] != self.story().map(|story| story.id) {
+            self.back();
+            self.selection_changed();
+        }
+    }
+
+    fn apply_feed(&mut self, index: usize, request: u64, result: reqwest::Result<Batch<Story>>) {
+        if self.feeds[index].loading != Some(request) {
+            return;
+        }
+        let selected = self.selections();
+        let previous = selected[self.active];
+        if let Some(items) = self.feeds[index].update(result) {
+            for story in items {
+                self.cache_story(request, story);
+            }
+            self.restore_selections(selected);
+            if let Some(id) = previous
+                && (index == self.active || self.stories[&id].request == request)
+                && self.story().is_some_and(|story| story.id == id)
+                && (self.screen == Screen::Comments || self.split)
+            {
+                self.request_discussion();
+            }
+        }
+
+        // Keep snapshots that an older in-flight feed could otherwise reintroduce.
+        let oldest = self.feeds.iter().filter_map(|feed| feed.loading).min();
+        self.stories.retain(|id, cached| {
+            oldest.is_some_and(|request| request < cached.request)
+                || self.recent.contains(id)
+                || self.feeds.iter().any(|feed| feed.ids.contains(id))
+        });
+    }
+
     fn apply(&mut self, update: Update) {
         match update {
-            Update::Feed(index, result) => {
-                let previous = self.feed().story().map(|story| story.id);
-                self.feeds[index].update(result);
-                if index == self.active {
-                    if let Some(id) = previous {
-                        self.view.invalidate(id);
-                    }
-                    if previous != self.feed().story().map(|story| story.id) {
-                        self.back();
-                        self.selection_changed();
-                    } else if self.screen == Screen::Comments || self.split {
-                        self.request_discussion();
-                    }
-                }
-            }
+            Update::Feed(index, request, result) => self.apply_feed(index, request, result),
             Update::Story(id, request, result) => self.apply_story(id, request, result),
-            Update::Comments(parent, request, mode, batch) => {
-                self.apply_comments(parent, request, mode, batch)
+            Update::Comments(parent, request, batch) => self.apply_comments(parent, request, batch),
+            Update::ArticleOpened(id, count, result) => {
+                if result.is_ok() {
+                    let count = self
+                        .stories
+                        .get(&id)
+                        .map_or(count, |cached| cached.story.descendants.unwrap_or(0));
+                    self.record_visit(id, count);
+                } else {
+                    self.notice = Some("Could not open article");
+                }
             }
             Update::HistoryError => self.notice = Some("Reading history unavailable"),
         }
@@ -491,7 +603,11 @@ impl App {
         let feed = &mut self.feeds[self.active];
         feed.offset = feed
             .offset
-            .min(feed.visible().count().saturating_sub(self.page_size))
+            .min(
+                feed.visible(&self.stories)
+                    .count()
+                    .saturating_sub(self.page_size),
+            )
             .clamp(
                 (feed.selected + 1).saturating_sub(self.page_size),
                 feed.selected,
@@ -505,7 +621,7 @@ impl App {
                 feed.selected = feed
                     .selected
                     .saturating_add_signed(delta)
-                    .min(feed.visible().count().saturating_sub(1));
+                    .min(feed.visible(&self.stories).count().saturating_sub(1));
                 self.selection_changed();
             }
             Screen::Comments => {
@@ -519,7 +635,7 @@ impl App {
 
     fn filter_key(&mut self, key: KeyCode) {
         let feed = &mut self.feeds[self.active];
-        let selected = feed.story().map(|s| s.id);
+        let selected = feed.story(&self.stories).map(|s| s.id);
         match key {
             KeyCode::Esc => {
                 self.editing = false;
@@ -535,7 +651,7 @@ impl App {
             KeyCode::Char(c) => feed.query.push(c),
             _ => return,
         }
-        feed.restore_selection(selected);
+        feed.restore_selection(&self.stories, selected);
         self.selection_changed();
     }
 
@@ -553,7 +669,7 @@ impl App {
                 dirty = true;
             }
             let loading = (self.split && self.preview.is_some())
-                || self.feeds.iter().any(|feed| feed.loading)
+                || self.feeds.iter().any(|feed| feed.loading.is_some())
                 || self
                     .branches
                     .values()
@@ -617,7 +733,7 @@ impl App {
             if delta == 0 {
                 let row = (mouse.row - self.targets.stories.y) as usize / 2;
                 let index = self.feed().offset + row;
-                if row < self.page_size && index < self.feed().visible().count() {
+                if row < self.page_size && index < self.visible_stories().count() {
                     self.feeds[self.active].selected = index;
                     self.selection_changed();
                     if !self.split {
@@ -675,14 +791,14 @@ impl App {
                 self.navigate(if c == 'u' { -step } else { step });
             }
             KeyCode::Char('w') => {
-                if let Some(story) = self.feed().story()
+                if let Some(story) = self.story()
                     && open::that_detached(story.thread_url()).is_err()
                 {
                     self.notice = Some("Could not open HN discussion");
                 }
             }
             KeyCode::Char('y') => {
-                if let Some(story) = self.feed().story() {
+                if let Some(story) = self.story() {
                     let url = story.url.clone().unwrap_or_else(|| story.thread_url());
                     let copy = crossterm::clipboard::CopyToClipboard::to_clipboard_from(url);
                     self.notice = Some(if crossterm::execute!(io::stdout(), copy).is_ok() {
@@ -709,7 +825,7 @@ impl App {
             KeyCode::Left => self.select_feed((self.active + FEEDS.len() - 1) % FEEDS.len()),
             KeyCode::Tab if self.screen == Screen::Comments => self.back(),
             KeyCode::Tab | KeyCode::Char('l') => self.discussion(),
-            KeyCode::Char('f') if self.feed().story().is_some() => {
+            KeyCode::Char('f') if self.story().is_some() => {
                 self.discussion();
                 self.fullscreen = !self.fullscreen;
             }
@@ -722,15 +838,7 @@ impl App {
             }
             KeyCode::Char('r') if self.screen == Screen::Comments => self.refresh_discussion(),
             KeyCode::Char('r') => self.refresh(),
-            KeyCode::Char('o') => {
-                if let Some(url) = self.feed().story().and_then(|s| s.url.as_ref()) {
-                    if open::that_detached(url).is_ok() {
-                        self.record_visit();
-                    } else {
-                        self.notice = Some("Could not open article");
-                    }
-                }
-            }
+            KeyCode::Char('o') => self.open_article(),
             _ => {}
         }
         true
@@ -752,39 +860,50 @@ mod tests {
         .unwrap()
     }
 
+    fn deliver_feed(app: &mut App, index: usize, items: Vec<Story>) {
+        let request = app.feeds[index].loading.unwrap_or_else(|| {
+            app.next_request += 1;
+            app.feeds[index].loading = Some(app.next_request);
+            app.next_request
+        });
+        app.apply(Update::Feed(
+            index,
+            request,
+            Ok(Batch {
+                items,
+                failed: vec![],
+                unavailable: vec![],
+            }),
+        ));
+    }
+
     #[test]
     fn filtering_and_refresh_follow_the_selected_story() {
-        let mut feed = Feed {
-            stories: stories(),
-            selected: 1,
-            ..Feed::default()
-        };
+        let mut app = App::new();
+        deliver_feed(&mut app, 0, stories());
+        app.feeds[0].selected = 1;
         for query in ["SECOND", "layout", "", "EXAMPLE.ORG", "absent"] {
-            let selected = feed.story().map(|s| s.id);
-            feed.query = query.to_owned();
-            feed.restore_selection(selected);
+            let selected = app.story().map(|s| s.id);
+            app.feeds[0].query = query.to_owned();
+            app.feeds[0].restore_selection(&app.stories, selected);
             let expected = match query {
                 "absent" => None,
                 "EXAMPLE.ORG" => Some(1),
                 _ => Some(2),
             };
-            assert_eq!(feed.story().map(|s| s.id), expected);
+            assert_eq!(app.story().map(|s| s.id), expected);
         }
-        feed.query.clear();
+        app.feeds[0].query.clear();
         let mut items = stories();
         items.reverse();
-        feed.update(Ok(Batch {
-            items,
-            failed: vec![],
-            unavailable: vec![],
-        }));
-        assert_eq!(feed.story().unwrap().id, 1);
+        deliver_feed(&mut app, 0, items);
+        assert_eq!(app.story().unwrap().id, 1);
     }
 
     #[test]
     fn resize_and_mouse_keep_the_visible_story_and_fold_cached_replies() {
         let mut app = App::new();
-        app.feeds[0].stories = stories();
+        deliver_feed(&mut app, 0, stories());
         for width in [85, 109, 110, 130] {
             let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
             terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
@@ -798,7 +917,7 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         };
         app.mouse(click);
-        assert_eq!(app.feed().story().unwrap().id, 2);
+        assert_eq!(app.story().unwrap().id, 2);
         assert!(app.preview.is_some());
         let comment: Comment =
             serde_json::from_str(r#"{"id":3,"by":"reader","text":"Response","kids":[4]}"#).unwrap();
@@ -830,7 +949,7 @@ mod tests {
         app.key(KeyCode::Enter.into());
         assert!(!app.branches[&3].expanded);
         app.key(KeyCode::Esc.into());
-        assert_eq!(app.feed().story().unwrap().id, 2);
+        assert_eq!(app.story().unwrap().id, 2);
         assert!(app.screen == Screen::Story);
     }
 
@@ -848,18 +967,144 @@ mod tests {
 
     // Drive completions explicitly on the current-thread runtime before spawned HTTP tasks run.
     #[tokio::test]
+    async fn older_feed_completion_preserves_the_newer_discussion_story_and_comments() {
+        let mut app = App::new();
+        deliver_feed(&mut app, 0, stories());
+        app.feeds[0].selected = 1;
+        app.discussion();
+        app.refresh();
+
+        app.refresh_discussion();
+        let mut newer = app.story().unwrap().clone();
+        newer.kids = Some(vec![3, 4]);
+        newer.descendants = Some(2);
+        app.apply(Update::Story(
+            2,
+            app.branches[&2].refreshing.unwrap(),
+            Ok(newer),
+        ));
+        app.apply(Update::Comments(
+            2,
+            app.branches[&2].loading.as_ref().unwrap().id,
+            comments(&[3, 4]),
+        ));
+
+        let mut older = stories();
+        older[0].score = Some(10);
+        deliver_feed(&mut app, 0, older);
+        assert_eq!(app.story().unwrap().descendants, Some(2));
+        assert_eq!(app.history.previous(2), Some(2));
+        assert_eq!(app.branches[&2].ids, [3, 4]);
+        assert!(app.branches[&2].comments.contains_key(&4));
+        assert_eq!(app.visible_stories().next().unwrap().score, Some(10));
+    }
+
+    #[tokio::test]
+    async fn switching_to_a_cached_feed_keeps_newer_comments_and_expanded_replies() {
+        let mut app = App::new();
+        deliver_feed(&mut app, 2, stories());
+        app.feeds[2].selected = 1;
+
+        let mut newer = stories();
+        newer[1].kids = Some(vec![3, 4]);
+        newer[1].descendants = Some(3);
+        deliver_feed(&mut app, 0, newer);
+        app.feeds[0].selected = 1;
+        app.discussion();
+
+        let mut batch = comments(&[3, 4]);
+        batch.items[1].kids = vec![5];
+        app.apply(Update::Comments(
+            2,
+            app.branches[&2].loading.as_ref().unwrap().id,
+            batch,
+        ));
+        app.load_comments(2, 4, vec![5], Fetch::Missing);
+        app.apply(Update::Comments(
+            4,
+            app.branches[&4].loading.as_ref().unwrap().id,
+            comments(&[5]),
+        ));
+
+        app.select_feed(2);
+        app.discussion();
+        assert!(app.feed().loading.is_none());
+        assert_eq!(app.story().unwrap().descendants, Some(3));
+        assert_eq!(app.branches[&2].ids, [3, 4]);
+        assert!(app.branches[&4].expanded);
+        assert!(app.branches[&4].comments.contains_key(&5));
+    }
+
+    #[tokio::test]
+    async fn repeated_refresh_waits_for_metadata_comments_and_expanded_replies() {
+        let mut app = App::new();
+        deliver_feed(&mut app, 0, stories());
+        app.feeds[0].selected = 1;
+        app.discussion();
+        app.load_comments(2, 3, vec![4], Fetch::Missing);
+        let refresh = KeyCode::Char('r').into();
+
+        app.key(refresh);
+        let metadata = app.branches[&2].refreshing.unwrap();
+        app.key(refresh);
+        assert_eq!(app.next_request, metadata);
+
+        let story = app.story().unwrap().clone();
+        app.apply(Update::Story(2, metadata, Ok(story)));
+        let root_batch = app.branches[&2].loading.as_ref().unwrap().id;
+        app.key(refresh);
+        assert_eq!(app.next_request, root_batch);
+
+        let mut batch = comments(&[3]);
+        batch.items[0].kids = vec![4];
+        app.apply(Update::Comments(2, root_batch, batch));
+        let reply_batch = app.branches[&3].loading.as_ref().unwrap().id;
+        assert_eq!(
+            app.branches[&3].loading.as_ref().unwrap().mode,
+            Fetch::Refresh
+        );
+        app.key(refresh);
+        assert_eq!(app.next_request, reply_batch);
+
+        app.apply(Update::Comments(3, reply_batch, comments(&[4])));
+        app.key(refresh);
+        assert_eq!(app.branches[&2].refreshing, Some(reply_batch + 1));
+    }
+
+    #[test]
+    fn article_launch_records_only_success_for_the_original_story() {
+        let mut app = App::new();
+        let mut items = stories();
+        items[0].descendants = Some(4);
+        deliver_feed(&mut app, 0, items);
+        app.feeds[0].selected = 1;
+
+        app.apply(Update::ArticleOpened(
+            1,
+            4,
+            Err(io::ErrorKind::NotFound.into()),
+        ));
+        assert_eq!(app.notice, Some("Could not open article"));
+        assert_eq!(app.history.previous(1), None);
+        app.apply(Update::ArticleOpened(1, 4, Ok(())));
+        assert_eq!(app.history.previous(1), Some(4));
+        assert_eq!(app.history.previous(2), None);
+    }
+
+    #[tokio::test]
     async fn partial_failure_keeps_next_page_and_retries_only_failed_ids() {
         let mut app = App::new();
-        app.feeds[0].stories = stories();
+        let mut items = stories();
+        items[1].kids = Some((3..=13).collect());
+        deliver_feed(&mut app, 0, items);
         app.feeds[0].selected = 1;
-        app.feeds[0].stories[1].kids = Some((3..=13).collect());
         app.request_discussion();
         assert_eq!(app.history.previous(2), None);
-        let token = app.branches[&2].loading.unwrap();
+        let token = app.branches[&2].loading.as_ref().unwrap().id;
         let mut batch = comments(&[3, 4, 5, 6, 7, 8, 9, 10]);
         batch.failed.push(11);
         batch.unavailable.push(12);
-        app.apply(Update::Comments(2, token, Fetch::Missing, batch));
+        app.apply(Update::Comments(2, token, batch));
         let mut terminal = Terminal::new(TestBackend::new(110, 24)).unwrap();
         terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
         let last = app.view.len() - 1;
@@ -871,8 +1116,7 @@ mod tests {
         assert_eq!(branch.requests(Fetch::Missing), [13]);
         app.apply(Update::Comments(
             2,
-            branch.loading.unwrap(),
-            Fetch::Missing,
+            branch.loading.as_ref().unwrap().id,
             comments(&[13]),
         ));
         let branch = &app.branches[&2];
@@ -880,8 +1124,7 @@ mod tests {
         app.fetch_page(2, Fetch::Retry);
         app.apply(Update::Comments(
             2,
-            app.branches[&2].loading.unwrap(),
-            Fetch::Retry,
+            app.branches[&2].loading.as_ref().unwrap().id,
             comments(&[11]),
         ));
         let branch = &app.branches[&2];
@@ -893,10 +1136,10 @@ mod tests {
     #[tokio::test]
     async fn refreshing_an_empty_story_discovers_comments_and_updates_expanded_replies() {
         let mut app = App::new();
-        app.feeds[0].stories = stories();
+        deliver_feed(&mut app, 0, stories());
         app.discussion();
         app.key(KeyCode::Char('r').into());
-        let mut story = app.feed().story().unwrap().clone();
+        let mut story = app.story().unwrap().clone();
         story.kids = Some(vec![3]);
         story.descendants = Some(2);
         app.apply(Update::Story(
@@ -904,18 +1147,17 @@ mod tests {
             app.branches[&1].refreshing.unwrap(),
             Ok(story.clone()),
         ));
-        assert_eq!(app.feed().story().unwrap().descendants, Some(2));
+        assert_eq!(app.story().unwrap().descendants, Some(2));
         assert_eq!(app.branches[&1].ids, [3]);
         let mut batch = comments(&[3]);
         batch.items[0].kids = vec![4];
         app.apply(Update::Comments(
             1,
-            app.branches[&1].loading.unwrap(),
-            Fetch::Refresh,
+            app.branches[&1].loading.as_ref().unwrap().id,
             batch,
         ));
         app.load_comments(1, 3, vec![4], Fetch::Missing);
-        let stale = app.branches[&3].loading.unwrap();
+        let stale = app.branches[&3].loading.as_ref().unwrap().id;
         app.refresh_discussion();
         story.descendants = Some(3);
         app.apply(Update::Story(
@@ -927,19 +1169,17 @@ mod tests {
         batch.items[0].kids = vec![5, 6];
         app.apply(Update::Comments(
             1,
-            app.branches[&1].loading.unwrap(),
-            Fetch::Refresh,
+            app.branches[&1].loading.as_ref().unwrap().id,
             batch,
         ));
-        app.apply(Update::Comments(3, stale, Fetch::Missing, comments(&[4])));
+        app.apply(Update::Comments(3, stale, comments(&[4])));
         let branch = &app.branches[&3];
         assert_eq!(branch.ids, [5, 6]);
         assert!(branch.expanded);
         assert!(branch.comments.is_empty());
         app.apply(Update::Comments(
             3,
-            branch.loading.unwrap(),
-            Fetch::Refresh,
+            branch.loading.as_ref().unwrap().id,
             comments(&[5, 6]),
         ));
         assert_eq!(app.branches[&3].comments.len(), 2);
@@ -948,34 +1188,20 @@ mod tests {
     #[tokio::test]
     async fn inactive_feed_updates_and_evicted_replies_cannot_replace_current_story() {
         let mut app = App::new();
-        app.feeds[0].stories = stories();
+        deliver_feed(&mut app, 0, stories());
         app.feeds[0].selected = 1;
         app.request_discussion();
         app.load_comments(2, 3, vec![4], Fetch::Missing);
-        let stale = app.branches[&3].loading.unwrap();
+        let stale = app.branches[&3].loading.as_ref().unwrap().id;
         app.select_feed(1);
-        app.apply(Update::Feed(
-            1,
-            Ok(Batch {
-                items: stories(),
-                failed: vec![],
-                unavailable: vec![],
-            }),
-        ));
-        app.apply(Update::Feed(
-            0,
-            Ok(Batch {
-                items: vec![],
-                failed: vec![],
-                unavailable: vec![],
-            }),
-        ));
-        assert_eq!(app.feed().story().unwrap().id, 1);
+        deliver_feed(&mut app, 1, stories());
+        deliver_feed(&mut app, 0, vec![]);
+        assert_eq!(app.story().unwrap().id, 1);
         for id in 10..10 + DISCUSSION_LIMIT as i32 {
             app.touch_discussion(id);
             app.load_comments(id, id, vec![], Fetch::Missing);
         }
-        app.apply(Update::Comments(3, stale, Fetch::Missing, comments(&[4])));
+        app.apply(Update::Comments(3, stale, comments(&[4])));
         assert_eq!(app.branches.len(), DISCUSSION_LIMIT);
         assert!(!app.branches.contains_key(&2));
         assert!(!app.branches.contains_key(&3));
@@ -984,15 +1210,14 @@ mod tests {
     #[tokio::test]
     async fn a_new_comment_above_the_cursor_keeps_the_same_body_line_selected() {
         let mut app = App::new();
-        app.feeds[0].stories = stories();
+        deliver_feed(&mut app, 0, stories());
         app.feeds[0].selected = 1;
         app.discussion();
         let mut initial = comments(&[3]);
         initial.items[0].kids = vec![7];
         app.apply(Update::Comments(
             2,
-            app.branches[&2].loading.unwrap(),
-            Fetch::Missing,
+            app.branches[&2].loading.as_ref().unwrap().id,
             initial,
         ));
         let mut terminal = Terminal::new(TestBackend::new(110, 24)).unwrap();
@@ -1001,7 +1226,7 @@ mod tests {
         let action = Some(Action::Replies { parent: 2, id: 3 });
         assert_eq!(app.view.action(app.cursor), action);
         app.refresh_discussion();
-        let mut story = app.feed().story().unwrap().clone();
+        let mut story = app.story().unwrap().clone();
         story.kids = Some(vec![4, 3]);
         app.apply(Update::Story(
             2,
@@ -1012,8 +1237,7 @@ mod tests {
         batch.items[1].kids = vec![7];
         app.apply(Update::Comments(
             2,
-            app.branches[&2].loading.unwrap(),
-            Fetch::Refresh,
+            app.branches[&2].loading.as_ref().unwrap().id,
             batch,
         ));
         terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();

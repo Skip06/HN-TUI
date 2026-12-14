@@ -74,7 +74,8 @@ impl Drop for History {
 }
 
 fn save_count(path: &Path, id: i32, count: i32, shutdown: &OnceLock<Instant>) -> io::Result<()> {
-    fs::create_dir_all(path.parent().unwrap())?;
+    let directory = path.parent().unwrap();
+    fs::create_dir_all(directory)?;
 
     // Lock a stable sibling because rename replaces the history file itself.
     let lock = File::options()
@@ -101,18 +102,10 @@ fn save_count(path: &Path, id: i32, count: i32, shutdown: &OnceLock<Instant>) ->
     let mut counts = read_counts(path)?;
     counts.insert(id, count);
 
-    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let mut file = File::create_new(&temp)?;
-    let save = || -> io::Result<()> {
-        file.write_all(&serde_json::to_vec(&counts)?)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, path)
-    };
-    if let Err(err) = save() {
-        let _ = fs::remove_file(temp);
-        return Err(err);
-    }
+    let mut temp = tempfile::NamedTempFile::new_in(directory)?;
+    temp.write_all(&serde_json::to_vec(&counts)?)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
     Ok(())
 }
 
@@ -148,18 +141,15 @@ fn state_dir() -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    struct TempDir(PathBuf);
+    struct TempDir(tempfile::TempDir);
 
     impl TempDir {
-        fn new(name: &str) -> Self {
-            let dir =
-                std::env::temp_dir().join(format!("hn-history-{}-{name}", std::process::id()));
-            fs::create_dir(&dir).unwrap();
-            Self(dir)
+        fn new() -> Self {
+            Self(tempfile::tempdir().unwrap())
         }
 
         fn path(&self) -> PathBuf {
-            self.0.join("history.json")
+            self.0.path().join("history.json")
         }
 
         fn load(&self) -> History {
@@ -167,15 +157,23 @@ mod tests {
         }
     }
 
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    #[test]
+    fn stale_pid_temp_file_does_not_block_history_writes() {
+        let dir = TempDir::new();
+        let stale = dir
+            .path()
+            .with_extension(format!("{}.tmp", std::process::id()));
+        fs::write(&stale, b"old temporary data").unwrap();
+
+        save_count(&dir.path(), 1, 42, &OnceLock::new()).unwrap();
+
+        assert_eq!(read_counts(&dir.path()).unwrap(), Counts::from([(1, 42)]));
+        assert_eq!(fs::read(stale).unwrap(), b"old temporary data");
     }
 
     #[test]
     fn record_updates_immediately_while_locked_and_drains_in_order() {
-        let dir = TempDir::new("ordered");
+        let dir = TempDir::new();
         let lock = File::create(dir.path().with_extension("lock")).unwrap();
         lock.lock().unwrap();
         let mut history = dir.load();
@@ -200,7 +198,7 @@ mod tests {
 
     #[test]
     fn shutdown_reports_stuck_lock_and_returns() {
-        let dir = TempDir::new("shutdown");
+        let dir = TempDir::new();
         let lock = File::create(dir.path().with_extension("lock")).unwrap();
         lock.lock().unwrap();
         let (errors, received) = mpsc::channel();
@@ -219,7 +217,7 @@ mod tests {
 
     #[test]
     fn stale_session_merges_other_sessions_updates() {
-        let dir = TempDir::new("merge");
+        let dir = TempDir::new();
         let mut first = dir.load();
         let mut second = dir.load();
         first.record(1, 10);
@@ -234,7 +232,7 @@ mod tests {
 
     #[test]
     fn unreadable_history_reports_load_and_write_failures() {
-        let dir = TempDir::new("errors");
+        let dir = TempDir::new();
         fs::create_dir(dir.path()).unwrap();
         let (errors, received) = mpsc::channel();
         let mut history = History::from_path(dir.path(), move || errors.send(()).unwrap());
@@ -246,7 +244,7 @@ mod tests {
 
     #[test]
     fn corrupt_history_reports_error_without_overwriting_or_reverting_memory() {
-        let dir = TempDir::new("corrupt");
+        let dir = TempDir::new();
         let (errors, received) = mpsc::channel();
         let mut history = History::from_path(dir.path(), move || errors.send(()).unwrap());
         fs::write(dir.path(), b"{").unwrap();
