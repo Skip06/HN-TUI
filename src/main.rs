@@ -1,15 +1,9 @@
-//`?` only works if your function returns a `Result` or `Option`
-
 mod api;
 mod app;
+mod history;
 mod ui;
-use app::App;
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut app = App::new(); //canot write let in global level
-    App::run(&mut app).await?;
-
-    Ok(())
+async fn main() -> std::io::Result<()> {
+    app::App::new().run()
 }
-//let app = App::new();    //canot write let in global level
